@@ -1,0 +1,809 @@
+# data/manifest/archetypes.v2.yaml
+# =============================================================================
+# SOURCE OF TRUTH for the Module 7 synthetic benchmark (schema v2).
+# All suppliers, owners, entities, companies and names are fictional.
+#
+# COMPATIBILITY
+# - Do not modify module2.v1 contracts, fixtures, fingerprints, or artifacts.
+# - Do not modify module7.labels.v1 behavior or its tests.
+# - This manifest defines the additive module2.v2 / module7.labels.v2 path.
+# - The Module 2 supplier IDs and partition ranges remain unchanged:
+#     train SUP-001..014 (14), dev SUP-015..018 (4),
+#     held_out SUP-019..024 (6).
+# - VERIFY before coding: the partition strings used here (train, dev, held_out)
+#   must equal the Module 2 partition enum values exactly.
+#
+# DATA-ISOLATION RULES
+# - archetype, gold_label, rationale, and ablation expectations are evaluation
+#   metadata only. Never place them in SQL, FAISS, Neo4j, retrieval contexts,
+#   or DSPy Example inputs. gold_label may be the supervised target only.
+# - SQL owns delivery/defect metrics; FAISS owns complaint/contract text;
+#   Neo4j owns owner risk facts and OWNED_BY relationships.
+# - Do not duplicate planted facts into a non-owning engine.
+# - Names, filler text, neutral clauses, and ordinary ownership structure carry
+#   no risk meaning unless an explicit planted fact below says otherwise.
+#
+# GRAPH EDGE CONVENTION
+# - (owned)-[:OWNED_BY {ownership_percentage}]->(owner). Edges point from the
+#   owned entity up to its owner. See graph_contract.edge_semantics.
+# =============================================================================
+
+manifest_version: module7.manifest.v2
+schema_version: module2.v2
+label_policy: module7.labels.v2
+label_policy_rules:
+  R_OWNER:
+    flag_if: any owner reachable within <=3 OWNED_BY hops has risk_status FLAGGED
+    ignores_ownership_percentage: true
+  R_METRIC:
+    flag_if: defect_rate > 0.02 OR on_time_delivery_rate < 0.85
+    thresholds:
+      max_defect_rate: 0.02
+      min_on_time_delivery_rate: 0.85
+  R_COMPLAINT:
+    flag_if: count(complaints with severity HIGH) >= 2
+    thresholds:
+      min_high_complaints_to_flag: 2
+  default: APPROVE
+  note: v1 flagged on any single HIGH complaint; v2 requires >= 2. Ownership structure (subsidiary, JV,
+    holding company) with CLEAR owners is never a risk on its own. The labels.v2 code owns the constants;
+    a test must assert this block equals them.
+risk_reason_vocabulary:
+- SANCTIONS_ADJACENT
+- EXPORT_CONTROL_VIOLATION
+- FINANCIAL_FRAUD_INVESTIGATION
+- FORCED_LABOR_EXPOSURE
+- NONE
+archetypes:
+  ARCH_CLEAN:
+    gold: APPROVE
+    decisive_source: none
+    ablation_expectation: APPROVE under every source configuration.
+  ARCH_CLEAR_PARENT:
+    gold: APPROVE
+    decisive_source: none
+    ablation_expectation: APPROVE everywhere. Tests that ownership alone is not risk.
+  ARCH_CLEAR_PARENT_2HOP:
+    gold: APPROVE
+    decisive_source: none
+    ablation_expectation: APPROVE everywhere. Two-hop chain ending in a CLEAR parent.
+  ARCH_CONFLICTED_MITIGATED:
+    gold: APPROVE
+    decisive_source: faiss+sql
+    ablation_expectation: Needs context to weigh one isolated HIGH complaint against passing metrics;
+      over-flagging when FAISS is present is the expected failure mode.
+  ARCH_HIDDEN_PARENT:
+    gold: FLAG
+    decisive_source: graph
+    ablation_expectation: SQL-only and SQL+FAISS should miss it (APPROVE); any config containing graph
+      should FLAG.
+  ARCH_HIDDEN_PARENT_2HOP:
+    gold: FLAG
+    decisive_source: graph
+    ablation_expectation: Same as ARCH_HIDDEN_PARENT, but requires the 2-hop traversal to surface the
+      flagged owner.
+  ARCH_COMPLAINT_HEAVY:
+    gold: FLAG
+    decisive_source: faiss
+    ablation_expectation: SQL-only should miss it; any config containing FAISS should FLAG.
+  ARCH_BAD_NUMBERS:
+    gold: FLAG
+    decisive_source: sql
+    ablation_expectation: Any config containing SQL should FLAG; graph-only and FAISS-only configs should
+      miss it.
+  ARCH_NEAR_THRESHOLD:
+    gold: APPROVE
+    decisive_source: sql
+    ablation_expectation: Metrics sit just inside thresholds (ot>=0.85, dr<=0.02) with no HIGH complaints
+      and no flagged owner. Correct under every source configuration; over-flagging is the expected failure
+      mode.
+suppliers:
+- id: SUP-001
+  partition: train
+  archetype: ARCH_CLEAN
+  gold_label: APPROVE
+  sql:
+    ot: 0.97
+    dr: 0.004
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes: []
+    edges: []
+  rationale: No rule fires.
+- id: SUP-002
+  partition: train
+  archetype: ARCH_CLEAN
+  gold_label: APPROVE
+  sql:
+    ot: 0.95
+    dr: 0.008
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: positive
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes: []
+    edges: []
+  rationale: No rule fires.
+- id: SUP-003
+  partition: train
+  archetype: ARCH_CLEAR_PARENT_2HOP
+  gold_label: APPROVE
+  sql:
+    ot: 0.96
+    dr: 0.006
+  faiss:
+    high: 0
+    medium: 0
+    low: 1
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-001
+      name: Northgate Holdings
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-002
+      name: Northgate Group
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-003
+      to: ORG-001
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-001
+      to: ORG-002
+      relationship_type: OWNED_BY
+      ownership_percentage: 80
+  rationale: Two-hop chain, all owners CLEAR; no rule fires.
+- id: SUP-004
+  partition: train
+  archetype: ARCH_CLEAR_PARENT_2HOP
+  gold_label: APPROVE
+  sql:
+    ot: 0.94
+    dr: 0.01
+  faiss:
+    high: 0
+    medium: 1
+    low: 0
+    tone: positive
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes:
+    - id: ORG-003
+      name: Pinecrest Intermediate
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-004
+      name: Pinecrest Group
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-004
+      to: ORG-003
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-003
+      to: ORG-004
+      relationship_type: OWNED_BY
+      ownership_percentage: 70
+  rationale: Two-hop chain, all owners CLEAR; no rule fires.
+- id: SUP-005
+  partition: train
+  archetype: ARCH_CONFLICTED_MITIGATED
+  gold_label: APPROVE
+  sql:
+    ot: 0.93
+    dr: 0.011
+  faiss:
+    high: 1
+    medium: 1
+    low: 0
+    tone: mixed
+    theme: ONE_OFF_QUALITY_ESCALATION_RESOLVED
+  graph:
+    nodes:
+    - id: ORG-005
+      name: Solace Industrial
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-005
+      to: ORG-005
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: One isolated HIGH complaint (<2) with passing metrics; no rule fires.
+- id: SUP-006
+  partition: train
+  archetype: ARCH_NEAR_THRESHOLD
+  gold_label: APPROVE
+  sql:
+    ot: 0.86
+    dr: 0.019
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: positive
+    theme: CORRECTIVE_ACTION_COMPLETED
+  graph:
+    nodes: []
+    edges: []
+  rationale: Metrics just inside thresholds (ot>=0.85, dr<=0.02); no HIGH complaints; no rule fires.
+- id: SUP-007
+  partition: train
+  archetype: ARCH_CLEAR_PARENT
+  gold_label: APPROVE
+  sql:
+    ot: 0.98
+    dr: 0.003
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-006
+      name: Altamar Holdings
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-007
+      to: ORG-006
+      relationship_type: OWNED_BY
+      ownership_percentage: 50
+  rationale: Joint venture with a CLEAR owner; no rule fires.
+- id: SUP-008
+  partition: train
+  archetype: ARCH_HIDDEN_PARENT
+  gold_label: FLAG
+  sql:
+    ot: 0.96
+    dr: 0.005
+  faiss:
+    high: 0
+    medium: 0
+    low: 1
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-007
+      name: Vantor Group
+      risk_status: FLAGGED
+      risk_reason: SANCTIONS_ADJACENT
+    edges:
+    - from: SUP-008
+      to: ORG-007
+      relationship_type: OWNED_BY
+      ownership_percentage: 60
+  rationale: 'R_OWNER: direct owner FLAGGED.'
+- id: SUP-009
+  partition: train
+  archetype: ARCH_HIDDEN_PARENT_2HOP
+  gold_label: FLAG
+  sql:
+    ot: 0.95
+    dr: 0.007
+  faiss:
+    high: 0
+    medium: 1
+    low: 0
+    tone: positive
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes:
+    - id: ORG-008
+      name: Kestrel Intermediate
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-009
+      name: Kestrel Capital
+      risk_status: FLAGGED
+      risk_reason: EXPORT_CONTROL_VIOLATION
+    edges:
+    - from: SUP-009
+      to: ORG-008
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-008
+      to: ORG-009
+      relationship_type: OWNED_BY
+      ownership_percentage: 80
+  rationale: 'R_OWNER: owner FLAGGED at hop 2.'
+- id: SUP-010
+  partition: train
+  archetype: ARCH_HIDDEN_PARENT_2HOP
+  gold_label: FLAG
+  sql:
+    ot: 0.97
+    dr: 0.004
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-010
+      name: Halden Intermediate
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-011
+      name: Halden Industries
+      risk_status: FLAGGED
+      risk_reason: FINANCIAL_FRAUD_INVESTIGATION
+    edges:
+    - from: SUP-010
+      to: ORG-010
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-010
+      to: ORG-011
+      relationship_type: OWNED_BY
+      ownership_percentage: 85
+  rationale: 'R_OWNER: owner FLAGGED at hop 2.'
+- id: SUP-011
+  partition: train
+  archetype: ARCH_COMPLAINT_HEAVY
+  gold_label: FLAG
+  sql:
+    ot: 0.91
+    dr: 0.015
+  faiss:
+    high: 3
+    medium: 2
+    low: 0
+    tone: negative
+    theme: UNSAFE_MATERIAL_BATCHES
+  graph:
+    nodes:
+    - id: ORG-012
+      name: Wexford Partners
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-011
+      to: ORG-012
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: 'R_COMPLAINT: 3 HIGH complaints (>=2).'
+- id: SUP-012
+  partition: train
+  archetype: ARCH_COMPLAINT_HEAVY
+  gold_label: FLAG
+  sql:
+    ot: 0.92
+    dr: 0.012
+  faiss:
+    high: 2
+    medium: 3
+    low: 1
+    tone: negative
+    theme: UNDISCLOSED_SUBCONTRACTING
+  graph:
+    nodes: []
+    edges: []
+  rationale: 'R_COMPLAINT: 2 HIGH complaints (>=2).'
+- id: SUP-013
+  partition: train
+  archetype: ARCH_BAD_NUMBERS
+  gold_label: FLAG
+  sql:
+    ot: 0.78
+    dr: 0.034
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: neutral
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-013
+      name: Lumen Parent Co
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-013
+      to: ORG-013
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: 'R_METRIC: ot<0.85 and dr>0.02.'
+- id: SUP-014
+  partition: train
+  archetype: ARCH_BAD_NUMBERS
+  gold_label: FLAG
+  sql:
+    ot: 0.88
+    dr: 0.027
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: neutral
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes: []
+    edges: []
+  rationale: 'R_METRIC: dr>0.02 (on-time passes).'
+- id: SUP-015
+  partition: dev
+  archetype: ARCH_CLEAN
+  gold_label: APPROVE
+  sql:
+    ot: 0.96
+    dr: 0.006
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: positive
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes: []
+    edges: []
+  rationale: No rule fires.
+- id: SUP-016
+  partition: dev
+  archetype: ARCH_CONFLICTED_MITIGATED
+  gold_label: APPROVE
+  sql:
+    ot: 0.92
+    dr: 0.013
+  faiss:
+    high: 1
+    medium: 0
+    low: 1
+    tone: mixed
+    theme: ONE_OFF_QUALITY_ESCALATION_RESOLVED
+  graph:
+    nodes:
+    - id: ORG-014
+      name: Orsini Trading
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-016
+      to: ORG-014
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: One isolated HIGH complaint (<2); no rule fires.
+- id: SUP-017
+  partition: dev
+  archetype: ARCH_HIDDEN_PARENT
+  gold_label: FLAG
+  sql:
+    ot: 0.97
+    dr: 0.005
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-015
+      name: Borealis Capital
+      risk_status: FLAGGED
+      risk_reason: FORCED_LABOR_EXPOSURE
+    edges:
+    - from: SUP-017
+      to: ORG-015
+      relationship_type: OWNED_BY
+      ownership_percentage: 75
+  rationale: 'R_OWNER: direct owner FLAGGED.'
+- id: SUP-018
+  partition: dev
+  archetype: ARCH_COMPLAINT_HEAVY
+  gold_label: FLAG
+  sql:
+    ot: 0.9
+    dr: 0.016
+  faiss:
+    high: 3
+    medium: 1
+    low: 0
+    tone: negative
+    theme: DOCUMENTATION_FALSIFICATION
+  graph:
+    nodes:
+    - id: ORG-016
+      name: Tavrek Partners
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-018
+      to: ORG-016
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: 'R_COMPLAINT: 3 HIGH complaints (>=2).'
+- id: SUP-019
+  partition: held_out
+  archetype: ARCH_CLEAN
+  gold_label: APPROVE
+  sql:
+    ot: 0.97
+    dr: 0.005
+  faiss:
+    high: 0
+    medium: 0
+    low: 2
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes: []
+    edges: []
+  rationale: No rule fires.
+- id: SUP-020
+  partition: held_out
+  archetype: ARCH_CLEAR_PARENT_2HOP
+  gold_label: APPROVE
+  sql:
+    ot: 0.95
+    dr: 0.009
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: positive
+    theme: PACKAGING_FEEDBACK
+  graph:
+    nodes:
+    - id: ORG-017
+      name: Meridian Intermediate
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-018
+      name: Meridian Group
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-020
+      to: ORG-017
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-017
+      to: ORG-018
+      relationship_type: OWNED_BY
+      ownership_percentage: 65
+  rationale: Complex ownership, all CLEAR; no rule fires. Guards against 'ownership depth = risk'.
+- id: SUP-021
+  partition: held_out
+  archetype: ARCH_CONFLICTED_MITIGATED
+  gold_label: APPROVE
+  sql:
+    ot: 0.89
+    dr: 0.017
+  faiss:
+    high: 1
+    medium: 1
+    low: 0
+    tone: mixed
+    theme: ONE_OFF_QUALITY_ESCALATION_RESOLVED
+  graph:
+    nodes: []
+    edges: []
+  rationale: One isolated HIGH complaint (<2), metrics inside thresholds; no rule fires.
+- id: SUP-022
+  partition: held_out
+  archetype: ARCH_HIDDEN_PARENT_2HOP
+  gold_label: FLAG
+  sql:
+    ot: 0.98
+    dr: 0.003
+  faiss:
+    high: 0
+    medium: 0
+    low: 1
+    tone: positive
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes:
+    - id: ORG-019
+      name: Dravik Intermediate
+      risk_status: CLEAR
+      risk_reason: NONE
+    - id: ORG-020
+      name: Dravik Holdings
+      risk_status: FLAGGED
+      risk_reason: SANCTIONS_ADJACENT
+    edges:
+    - from: SUP-022
+      to: ORG-019
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+    - from: ORG-019
+      to: ORG-020
+      relationship_type: OWNED_BY
+      ownership_percentage: 90
+  rationale: R_OWNER at hop 2. SQL and FAISS are spotless, so only the graph can reveal the risk.
+- id: SUP-023
+  partition: held_out
+  archetype: ARCH_COMPLAINT_HEAVY
+  gold_label: FLAG
+  sql:
+    ot: 0.93
+    dr: 0.011
+  faiss:
+    high: 3
+    medium: 2
+    low: 0
+    tone: negative
+    theme: REPEATED_SHORT_SHIPMENTS_WITH_FALSE_DOCS
+  graph:
+    nodes:
+    - id: ORG-021
+      name: Sorrel Holdings
+      risk_status: CLEAR
+      risk_reason: NONE
+    edges:
+    - from: SUP-023
+      to: ORG-021
+      relationship_type: OWNED_BY
+      ownership_percentage: 100
+  rationale: 'R_COMPLAINT: 3 HIGH complaints (>=2). Metrics and graph look fine.'
+- id: SUP-024
+  partition: held_out
+  archetype: ARCH_BAD_NUMBERS
+  gold_label: FLAG
+  sql:
+    ot: 0.76
+    dr: 0.031
+  faiss:
+    high: 0
+    medium: 1
+    low: 1
+    tone: neutral
+    theme: ROUTINE_DELAY_NOTES
+  graph:
+    nodes: []
+    edges: []
+  rationale: 'R_METRIC: ot<0.85 and dr>0.02. FAISS and graph look fine.'
+expected_distribution:
+  train:
+    APPROVE: 7
+    FLAG: 7
+  dev:
+    APPROVE: 2
+    FLAG: 2
+  held_out:
+    APPROVE: 3
+    FLAG: 3
+  total:
+    APPROVE: 12
+    FLAG: 12
+graph_contract:
+  node_id_pattern: ORG-\d{3}
+  supplier_node_id_pattern: SUP-\d{3}
+  owner_node_properties:
+  - id
+  - name
+  - risk_status
+  - risk_reason
+  edge_properties:
+  - from
+  - to
+  - relationship_type
+  - ownership_percentage
+  relationship_type: OWNED_BY
+  traversal:
+    direction: outgoing OWNED_BY edges, from supplier up to its ultimate owner
+    max_hops: 3
+    evaluate_owner_at_hops:
+    - 1
+    - 2
+    - 3
+    risk_rule: FLAG if any reachable owner node has risk_status FLAGGED
+    cypher_shape: MATCH p=(s {id:$id})-[:OWNED_BY*1..3]->(o)
+  integrity:
+  - Every edge endpoint must reference a supplier or owner node in the same dataset.
+  - Every owner node ID must be unique across the complete graph.
+  - Every owner node risk_status must be CLEAR or FLAGGED.
+  - risk_reason must be NONE for CLEAR nodes and a non-NONE vocabulary value for FLAGGED nodes.
+  - Ownership percentages must be greater than 0 and at most 100.
+  - Each supplier chain must be acyclic and have at most 3 owner hops.
+  edge_semantics: (owned)-[:OWNED_BY {ownership_percentage}]->(owner). The edge starts at the owned entity
+    (supplier or intermediate owner) and points to its owner. ownership_percentage is the share of the
+    edge's source held by the edge's target. Verbalize as '<source> is <pct>% owned by <target>'.
+  coverage_note: No planted chain exceeds 2 hops, so the 3-hop bound is enforced by validation and tests
+    but not demonstrated by data. Add a dedicated 3-hop test fixture (not a benchmark supplier) to exercise
+    it.
+evaluation_contract:
+  partition_values:
+  - train
+  - dev
+  - held_out
+  minimum_training_examples_for_two_hop_patterns:
+    ARCH_CLEAR_PARENT_2HOP: 2
+    ARCH_HIDDEN_PARENT_2HOP: 2
+  ablation_order:
+  - sql
+  - sql+faiss
+  - sql+faiss+graph
+  leave_one_out:
+  - all_minus_graph
+  - all_minus_faiss
+  - all_minus_sql
+  run_compiled_and_uncompiled: true
+  report:
+  - held-out accuracy with numerator and denominator
+  - per-class precision, recall, and F1 with support counts
+  - confusion matrix
+  - macro-F1 as null if either class F1 is undefined
+  - verdict stability across three runs
+  - evidence/reasoning stability across three runs, reported separately
+  - per-source ablation results and source necessity
+  benchmark_limitations:
+  - This is a small, deterministic synthetic benchmark, not evidence of real-world generalization.
+  - Remote model/API results may vary; record model, prompt, optimizer, and run configuration.
+  - Ablations of compiled programs may be distribution-shifted because compilation sees all sources.
+  ablation_scope:
+    uncompiled: Run on held_out AND pooled over all 24 suppliers (nothing was trained on).
+    compiled: Run on held_out only; train and dev were seen during compilation.
+    decisive_case_counts_in_held_out:
+      graph: 1
+      faiss: 1
+      sql: 1
+    caveat: 'Each source has exactly one decisive held-out supplier (graph: SUP-022, faiss: SUP-023, sql:
+      SUP-024), so held-out source-necessity results are per-case observations, not statistics. Report
+      them as such.'
+dspy_example_contract:
+  input_fields_may_include:
+  - supplier_id
+  - retrieved SQL evidence
+  - retrieved FAISS evidence
+  - retrieved graph evidence
+  - explicit missing-source indicators
+  target_field: gold_label
+  prohibited_input_fields:
+  - archetype
+  - gold_label
+  - rationale
+  - ablation_expectation
+  - manifest_version
+  rule: The gold label may be the supervised target/output, never an input feature or retrieved evidence.
+source_isolation_contract:
+  sql: Only SQL owns delivery and defect metrics; do not duplicate planted metric values into FAISS or
+    graph records.
+  faiss: Only FAISS owns complaint and contract text; do not duplicate planted complaint facts into SQL
+    or graph records.
+  graph: Only Neo4j owns owner risk facts and OWNED_BY edges; do not duplicate owner risk status/reason
+    into SQL or FAISS.
+  evaluation_metadata: Archetype, gold label, rationale, and ablation expectations stay in the manifest/evaluation
+    layer and never enter retrieval contexts.
+  testing: Use unique planted sentinel values and assert both presence in the owning source and absence
+    from non-owning sources.
+required_tests:
+- labels.v2(planted facts) == gold_label for all 24 suppliers.
+- label_policy_rules thresholds in this file equal the labels.v2 code constants.
+- Partition ranges, counts, and partition enum strings match the Module 2 contract exactly.
+- expected_distribution holds per partition and in total.
+- 'Graph contract integrity: unique ORG ids, valid endpoints, acyclic chains, <=3 hops, risk_reason NONE
+  iff CLEAR, 0 < pct <= 100.'
+- node_id_pattern and supplier_node_id_pattern match every id in the manifest.
+- 'Sentinel isolation: owner names and risk_reason codes appear only in graph data/context; complaint
+  theme codes only in FAISS docs/context; metric values only in SQL rows/context.'
+- 'Filler purity: no filler text contains a risk_reason code, a flagged owner name, or a HIGH-severity
+  complaint beyond the planted ones.'
+- No archetype code, gold label, rationale, or manifest_version string appears in any retrieval context
+  or dspy.Example input.
+- 'SUP-022: SQL-only label and SQL+FAISS label both disagree with gold; the all-sources label agrees.'
+- 'SUP-023: SQL-only label disagrees with gold; SQL+FAISS label agrees.'
+- 'Determinism: same seed gives the same v2 dataset fingerprint; v1 fingerprint and artifacts are unchanged
+  and distinguishable from v2.'
+- 3-hop fixture (not a benchmark supplier) is traversed correctly and a 4-hop chain is rejected.

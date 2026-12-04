@@ -1,4 +1,4 @@
-.PHONY: install lock index graph-ingest sql-build neo4j-up neo4j-down optimize test test-graph test-real-model lint typecheck check
+.PHONY: install lock index graph-ingest sql-build neo4j-up neo4j-down optimize test test-graph test-real-model lint typecheck check v2-manifest v2-generate v2-labels v2-graph-ingest v2-evaluate v2-ablate
 
 install:
 	uv sync --locked --group dev
@@ -25,6 +25,26 @@ sql-build:
 # This makes real language-model API calls; `make check` does not.
 optimize:
 	uv run --locked python -m supplier_risk.optimization
+
+# Module 7 v2: the additive manifest-driven benchmark. The first four targets are
+# offline; v2-evaluate and v2-ablate make real language-model calls.
+v2-manifest:
+	uv run --locked python -m supplier_risk.optimization.cli_v2 validate-manifest
+
+v2-generate:
+	uv run --locked python -m supplier_risk.data.generate_v2
+
+v2-labels:
+	uv run --locked python -m supplier_risk.optimization.cli_v2 validate-labels
+
+v2-graph-ingest:
+	uv run --locked python -m supplier_risk.graph.ingest_v2
+
+v2-evaluate:
+	uv run --locked python -m supplier_risk.optimization.cli_v2 evaluate --mode both
+
+v2-ablate:
+	uv run --locked python -m supplier_risk.optimization.cli_v2 evaluate --mode uncompiled
 
 test:
 	uv run --locked pytest -q
