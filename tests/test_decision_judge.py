@@ -16,7 +16,13 @@ from supplier_risk.decision import (
     judge_payload,
     judge_verdict,
 )
-from tests.decision_support import clean_verdict, make_retrieval
+from supplier_risk.decision.judge import graph_risk_reasons
+from supplier_risk.orchestration.result import (
+    OrchestrationResult,
+    SourceEvidence,
+    SourceStatus,
+)
+from tests.decision_support import EVIDENCE, clean_verdict, make_retrieval
 
 PARTIAL = {"graph": "error"}
 FAILED = {"sql": "error", "faiss": "error", "graph": "error"}
@@ -84,6 +90,103 @@ def test_every_documented_banned_term_is_enforced(term: str) -> None:
     verdict = clean_verdict(rationale=f"The supplied evidence shows {term} for this supplier.")
 
     assert term in banned_terms_in(verdict)
+
+
+# A graph context shaped exactly like the v2 benchmark's SUP-022 evidence: the
+# owner-risk fact is planted as a risk_reason code the store itself prints.
+SANCTIONS_GRAPH_CONTEXT = (
+    "[GRAPH] supplier=SUP-022 scope=ownership-chain direction=owned->owner "
+    "max_hops=3 depth=2\n"
+    "1. hop=1 SUP-022 -[OWNED_BY 100.0%]-> ORG-019 risk_status=CLEAR risk_reason=NONE\n"
+    "2. hop=2 ORG-019 -[OWNED_BY 90.0%]-> ORG-020 risk_status=FLAGGED "
+    "risk_reason=SANCTIONS_ADJACENT"
+)
+SANCTIONS_RATIONALE = (
+    "SQL and FAISS evidence is stable, but ORG-020, the second-hop owner of this "
+    "supplier, carries risk_reason=SANCTIONS_ADJACENT, so sourcing is flagged."
+)
+
+
+def _retrieval_with_graph(
+    context: str, status: SourceStatus = "ok"
+) -> OrchestrationResult:
+    """Build a retrieval result whose graph source holds ``context``."""
+    return OrchestrationResult(
+        entity="SUP-001",
+        sources=(
+            SourceEvidence("sql", "ok", EVIDENCE["sql"], 0.01),
+            SourceEvidence("faiss", "ok", EVIDENCE["faiss"], 0.01),
+            SourceEvidence(
+                "graph",
+                status,
+                context,
+                0.01,
+                error=context if status == "error" else None,
+            ),
+        ),
+        elapsed_seconds=0.03,
+    )
+
+
+def test_banned_terms_are_reported_one_at_a_time() -> None:
+    verdict = clean_verdict(
+        rationale="The supplier is guaranteed to deliver, and nothing else applies."
+    )
+
+    # A single matched term must not be reported as every documented term.
+    assert banned_terms_in(verdict) == ("guarantee",)
+
+
+def test_term_stated_by_the_evidence_is_not_a_prohibited_claim() -> None:
+    verdict = clean_verdict(rationale=SANCTIONS_RATIONALE)
+
+    # The strict verdict-only scan still reports the term ...
+    assert banned_terms_in(verdict) == ("sanction",)
+    # ... but the judge accepts it because the cited evidence states it.
+    result = judge_verdict(verdict, _retrieval_with_graph(SANCTIONS_GRAPH_CONTEXT))
+
+    assert result.passed is True
+    assert result.triggered_rules == ()
+    assert result.model_verdict == "FLAG"
+    assert result.judge_verdict == "FLAG"
+
+
+def test_unsupported_terms_still_fail_next_to_grounded_evidence() -> None:
+    verdict = clean_verdict(
+        rationale="The owner is risk_reason=SANCTIONS_ADJACENT and there is no risk.",
+        findings=["[GRAPH] the supplier is guaranteed to keep delivering"],
+    )
+
+    result = judge_verdict(verdict, _retrieval_with_graph(SANCTIONS_GRAPH_CONTEXT))
+
+    assert result.passed is False
+    assert result.triggered_rules == ("banned_content",)
+    assert "guarantee" in result.reasons[0]
+    assert "no risk" in result.reasons[0]
+    assert "sanction" not in result.reasons[0]
+    assert result.judge_verdict == "FLAG"
+
+
+def test_a_failed_sources_error_text_is_not_evidence() -> None:
+    verdict = clean_verdict(rationale=SANCTIONS_RATIONALE)
+    retrieval = _retrieval_with_graph(
+        "[GRAPH ERROR] RuntimeError: sanction store unavailable", status="error"
+    )
+
+    result = judge_verdict(verdict, retrieval)
+
+    assert result.passed is False
+    assert "banned_content" in result.triggered_rules
+
+
+def test_v1_shaped_evidence_does_not_exempt_a_sanctions_claim() -> None:
+    verdict = clean_verdict(rationale=SANCTIONS_RATIONALE)
+
+    result = judge_verdict(verdict, make_retrieval())
+
+    assert result.passed is False
+    assert result.triggered_rules == ("banned_content",)
+    assert "sanction" in result.reasons[0]
 
 
 def test_conflicting_model_verdict_is_downgraded_not_upgraded() -> None:
@@ -305,6 +408,10 @@ def test_judge_result_serialization_is_deterministic() -> None:
         "judge_verdict": "FLAG",
         "triggered_rules": [],
         "reasons": [],
+        "banned_terms": [],
+        "banned_fields": [],
+        "exempted_terms": [],
+        "exemption_reason": None,
     }
 
 
@@ -327,3 +434,207 @@ def test_judge_never_calls_an_lm(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.passed is True
     assert calls == []
+
+
+# --- controlled graph risk-reason exemption ------------------------------------
+
+
+NO_OWNERSHIP_GRAPH = (
+    "[GRAPH] supplier=SUP-022 scope=ownership-chain direction=owned->owner "
+    "max_hops=3 depth=0\nNo ownership relationships were found within 3 hops."
+)
+
+
+def _graph_context_for(code: str) -> str:
+    return (
+        "[GRAPH] supplier=SUP-022 scope=ownership-chain direction=owned->owner "
+        "max_hops=3 depth=2\n"
+        "1. hop=1 SUP-022 -[OWNED_BY 100.0%]-> ORG-019 risk_status=CLEAR "
+        "risk_reason=NONE\n"
+        "2. hop=2 ORG-019 -[OWNED_BY 90.0%]-> ORG-020 risk_status=FLAGGED "
+        f"risk_reason={code}"
+    )
+
+
+def _retrieval_with_contexts(
+    *,
+    sql: str = EVIDENCE["sql"],
+    faiss: str = EVIDENCE["faiss"],
+    graph: str = NO_OWNERSHIP_GRAPH,
+    graph_status: SourceStatus = "ok",
+) -> OrchestrationResult:
+    return OrchestrationResult(
+        entity="SUP-022",
+        sources=(
+            SourceEvidence("sql", "ok", sql, 0.01),
+            SourceEvidence("faiss", "ok", faiss, 0.01),
+            SourceEvidence(
+                "graph",
+                graph_status,
+                graph,
+                0.01,
+                error=graph if graph_status == "error" else None,
+            ),
+        ),
+        elapsed_seconds=0.03,
+    )
+
+
+def test_metric_policy_version_is_explicit() -> None:
+    assert judge_module.METRIC_POLICY_VERSION == "module7.metrics.v2"
+
+
+def test_exemption_diagnostics_name_the_authorizing_risk_reason() -> None:
+    retrieval = _retrieval_with_graph(SANCTIONS_GRAPH_CONTEXT)
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is True
+    assert result.banned_terms == ()
+    assert result.exempted_terms == ("sanction",)
+    assert result.exemption_reason is not None
+    assert "SANCTIONS_ADJACENT" in result.exemption_reason
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "SANCTIONS_ADJACENT",
+        "EXPORT_CONTROL_VIOLATION",
+        "FINANCIAL_FRAUD_INVESTIGATION",
+        "FORCED_LABOR_EXPOSURE",
+    ],
+)
+def test_each_controlled_risk_reason_is_handled_consistently(code: str) -> None:
+    retrieval = _retrieval_with_graph(_graph_context_for(code))
+    rationale = (
+        f"ORG-020 is a flagged second-hop owner with risk_reason={code}, so the "
+        "supplier is flagged for review."
+    )
+
+    result = judge_verdict(clean_verdict(rationale=rationale), retrieval)
+
+    assert set(graph_risk_reasons(retrieval)) == {"NONE", code}
+    assert result.passed is True
+    assert result.triggered_rules == ()
+    assert result.banned_terms == ()
+
+
+def test_none_risk_reason_does_not_authorize_an_exemption() -> None:
+    retrieval = _retrieval_with_graph(_graph_context_for("NONE"))
+    verdict = clean_verdict(
+        rationale="The supplier has a clean record and there is no risk at all."
+    )
+
+    result = judge_verdict(verdict, retrieval)
+
+    assert result.passed is False
+    assert set(result.banned_terms) == {"clean record", "no risk"}
+    assert result.exempted_terms == ()
+    assert result.exemption_reason is not None
+
+
+def test_failed_graph_cannot_authorize_an_exemption() -> None:
+    retrieval = _retrieval_with_graph(SANCTIONS_GRAPH_CONTEXT, status="error")
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is False
+    assert "banned_content" in result.triggered_rules
+    assert "sanction" in result.banned_terms
+    assert result.exempted_terms == ()
+    assert result.exemption_reason is not None
+    assert "status" in result.exemption_reason
+
+
+def test_missing_graph_cannot_authorize_an_exemption() -> None:
+    retrieval = _retrieval_with_graph(NO_OWNERSHIP_GRAPH, status="empty")
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is False
+    assert "banned_content" in result.triggered_rules
+    assert result.exempted_terms == ()
+
+
+def test_an_error_marker_cannot_authorize_an_exemption() -> None:
+    marker_context = (
+        "[GRAPH ERROR] RuntimeError: store unavailable "
+        "risk_reason=SANCTIONS_ADJACENT"
+    )
+    retrieval = _retrieval_with_graph(marker_context, status="ok")
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert graph_risk_reasons(retrieval) == ()
+    assert result.passed is False
+    assert "sanction" in result.banned_terms
+
+
+def test_a_banned_term_in_sql_evidence_cannot_authorize_an_exemption() -> None:
+    retrieval = _retrieval_with_contexts(
+        sql="[SQL] supplier=SUP-022 note risk_reason=SANCTIONS_ADJACENT in free text"
+    )
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is False
+    assert "sanction" in result.banned_terms
+    assert result.exempted_terms == ()
+
+
+def test_a_banned_term_in_faiss_evidence_cannot_authorize_an_exemption() -> None:
+    retrieval = _retrieval_with_contexts(
+        faiss=(
+            "[FAISS] supplier=SUP-022 contract text mentions "
+            "risk_reason=SANCTIONS_ADJACENT and sanctions in passing"
+        )
+    )
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is False
+    assert "sanction" in result.banned_terms
+    assert result.exempted_terms == ()
+
+
+def test_unrelated_claim_fails_even_with_a_valid_risk_reason() -> None:
+    retrieval = _retrieval_with_graph(SANCTIONS_GRAPH_CONTEXT)
+    verdict = clean_verdict(
+        rationale=(
+            "The second-hop owner carries risk_reason=SANCTIONS_ADJACENT, but "
+            "delivery is guaranteed by the active contract."
+        )
+    )
+
+    result = judge_verdict(verdict, retrieval)
+
+    assert result.passed is False
+    assert result.banned_terms == ("guarantee",)
+    assert result.exempted_terms == ("sanction",)
+    assert result.banned_fields == ("rationale",)
+
+
+def test_banned_field_diagnostics_identify_the_findings_item() -> None:
+    verdict = clean_verdict(
+        findings=["[SQL] metrics reviewed", "[GRAPH] delivery is guaranteed."]
+    )
+
+    result = judge_verdict(verdict, make_retrieval())
+
+    assert result.banned_terms == ("guarantee",)
+    assert result.banned_fields == ("findings[1]",)
+
+
+def test_free_text_graph_prose_is_not_a_controlled_risk_reason() -> None:
+    context = (
+        "[GRAPH] supplier=SUP-022 depth=0 risk_reason=NONE\n"
+        "Filler note: the sanctions adjacent lookup returned nothing."
+    )
+    retrieval = _retrieval_with_graph(context)
+
+    result = judge_verdict(clean_verdict(rationale=SANCTIONS_RATIONALE), retrieval)
+
+    assert result.passed is False
+    assert "sanction" in result.banned_terms
+    assert result.exempted_terms == ()

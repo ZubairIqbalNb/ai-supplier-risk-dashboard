@@ -41,6 +41,7 @@ suppliers in a different order are still comparable.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -129,9 +130,38 @@ def class_metrics(
     )
 
 
+# Mutually exclusive reasons an evaluated supplier has no accepted prediction.
+# A supplier is classified by exactly one of these, so the breakdown always
+# reconciles with ``no_prediction``.
+PredictionCategory = Literal["model_failure", "invalid_output", "judge_rejected"]
+
+# A citation is present when a finding or the rationale carries the source's tag.
+# Citation presence is *not* proof that the source caused the verdict.
+_SOURCE_TAGS: Final[tuple[tuple[str, str], ...]] = (
+    ("sql", "SQL"),
+    ("faiss", "FAISS"),
+    ("graph", "GRAPH"),
+)
+
+
+def cited_sources(
+    rationale: str | None, findings: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Return the source names cited by the validated rationale or findings."""
+    text = "\n".join(item for item in (rationale, *findings) if item)
+    return tuple(
+        name for name, label in _SOURCE_TAGS if re.search(rf"\[{label}\b", text, re.IGNORECASE)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ExampleOutcome:
-    """One auditable, per-example evaluation result."""
+    """One auditable, per-example evaluation result.
+
+    The validated verdict prose is stored with the judge diagnostics so a reader
+    can inspect what the model claimed and which rule rejected it. Raw provider
+    responses are never persisted; only fields that passed the verdict contract.
+    """
 
     supplier_id: str
     expected_verdict: Verdict
@@ -143,8 +173,31 @@ class ExampleOutcome:
     score: float
     triggered_rules: tuple[str, ...]
     error: str | None = None
+    rationale: str | None = None
+    findings: tuple[str, ...] = ()
+    missing_evidence: tuple[str, ...] = ()
+    judge_reasons: tuple[str, ...] = ()
+    banned_terms: tuple[str, ...] = ()
+    banned_fields: tuple[str, ...] = ()
+    exempted_terms: tuple[str, ...] = ()
+    exemption_reason: str | None = None
+    source_citations: tuple[str, ...] = ()
+    source_statuses: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def prediction_category(self) -> PredictionCategory | None:
+        """Return the mutually exclusive no-prediction reason, or ``None``."""
+        if self.accepted:
+            return None
+        if self.error is not None:
+            return "model_failure"
+        if not self.structurally_valid:
+            return "invalid_output"
+        return "judge_rejected"
 
     def to_dict(self) -> dict[str, object]:
+        statuses = dict(self.source_statuses)
+        citations = set(self.source_citations)
         return {
             "supplier_id": self.supplier_id,
             "expected_verdict": self.expected_verdict,
@@ -155,7 +208,22 @@ class ExampleOutcome:
             "correct": self.correct,
             "score": self.score,
             "triggered_rules": list(self.triggered_rules),
+            "no_prediction_reason": self.prediction_category,
             "error": self.error,
+            "rationale": self.rationale,
+            "findings": list(self.findings),
+            "missing_evidence": list(self.missing_evidence),
+            "judge_reasons": list(self.judge_reasons),
+            "banned_terms": list(self.banned_terms),
+            "banned_fields": list(self.banned_fields),
+            "exempted_terms": list(self.exempted_terms),
+            "exemption_reason": self.exemption_reason,
+            "source_citations": {
+                name: name in citations for name, _ in _SOURCE_TAGS
+            },
+            "source_statuses": {
+                name: statuses.get(name) for name, _ in _SOURCE_TAGS
+            },
         }
 
 
@@ -167,11 +235,18 @@ class EvaluationReport:
     partition: str
     total: int
     structurally_valid: int
+    # ``invalid`` keeps its historical meaning: every outcome without a validated
+    # payload, including model-call failures. ``invalid_outputs`` below excludes
+    # failures so the no-prediction breakdown is mutually exclusive.
     invalid: int
     accepted: int
     correct: int
     incorrect: int
     judge_rejections: int
+    invalid_outputs: int
+    model_failures: int
+    no_prediction: int
+    unclassified_no_prediction: int
     accuracy: float | None
     mean_score: float
     approve: ClassMetrics
@@ -186,10 +261,14 @@ class EvaluationReport:
             "total": self.total,
             "structurally_valid": self.structurally_valid,
             "invalid": self.invalid,
-            "accepted": self.accepted,
+            "invalid_outputs": self.invalid_outputs,
+            "model_failures": self.model_failures,
+            "judge_rejections": self.judge_rejections,
+            "accepted_predictions": self.accepted,
+            "no_prediction": self.no_prediction,
+            "unclassified_no_prediction": self.unclassified_no_prediction,
             "correct": self.correct,
             "incorrect": self.incorrect,
-            "judge_rejections": self.judge_rejections,
             "accuracy": self.accuracy,
             "mean_score": self.mean_score,
             "approve": self.approve.to_dict(),
@@ -197,6 +276,12 @@ class EvaluationReport:
             "macro_f1": self.macro_f1,
             "outcomes": [outcome.to_dict() for outcome in self.outcomes],
         }
+
+
+def _source_statuses(retrieval: object) -> tuple[tuple[str, str], ...]:
+    """Return each source's status, in canonical order, for the audit record."""
+    sources = getattr(retrieval, "sources", ())
+    return tuple((source.name, source.status) for source in sources)
 
 
 def _outcome_for(example: LabeledDecisionExample, program: Program) -> ExampleOutcome:
@@ -219,9 +304,13 @@ def _outcome_for(example: LabeledDecisionExample, program: Program) -> ExampleOu
             score=0.0,
             triggered_rules=(),
             error=f"{type(error).__name__}: {sanitize_error_message(str(error))}",
+            source_statuses=_source_statuses(retrieval),
         )
 
     result = evaluate_decision(example.to_dspy_example(), prediction)
+    verdict = result.verdict
+    rationale = None if verdict is None else verdict.rationale
+    findings = () if verdict is None else verdict.findings
     return ExampleOutcome(
         supplier_id=example.supplier_id,
         expected_verdict=example.expected_verdict,
@@ -232,7 +321,46 @@ def _outcome_for(example: LabeledDecisionExample, program: Program) -> ExampleOu
         correct=result.correct,
         score=result.score,
         triggered_rules=result.triggered_rules,
+        rationale=rationale,
+        findings=findings,
+        missing_evidence=() if verdict is None else verdict.missing_evidence,
+        judge_reasons=result.reasons,
+        banned_terms=result.banned_terms,
+        banned_fields=result.banned_fields,
+        exempted_terms=result.exempted_terms,
+        exemption_reason=result.exemption_reason,
+        source_citations=cited_sources(rationale, findings),
+        source_statuses=_source_statuses(retrieval),
     )
+
+
+def _validate_accounting(
+    *,
+    total: int,
+    accepted: int,
+    no_prediction: int,
+    unclassified: int,
+    matrix_total: int,
+) -> None:
+    """Reject an internally inconsistent report instead of publishing it.
+
+    These are construction invariants, not model outcomes: a violation means the
+    accounting code is wrong, so it is surfaced rather than silently reported.
+    """
+    issues: list[str] = []
+    if accepted + no_prediction != total:
+        issues.append(
+            f"accepted {accepted} + no_prediction {no_prediction} != total {total}"
+        )
+    if unclassified != 0:
+        issues.append(f"{unclassified} no-prediction outcome(s) were unclassified")
+    if matrix_total != accepted:
+        issues.append(
+            f"confusion-matrix cells sum to {matrix_total}, but {accepted} predictions "
+            "were accepted"
+        )
+    if issues:
+        raise ValueError("inconsistent evaluation accounting: " + "; ".join(issues))
 
 
 def evaluate_program(
@@ -276,6 +404,30 @@ def evaluate_program(
     )
     total = len(outcomes)
     correct = sum(1 for outcome in outcomes if outcome.correct)
+    accepted = sum(1 for outcome in outcomes if outcome.accepted)
+    categories = [outcome.prediction_category for outcome in outcomes]
+    judge_rejections = sum(1 for item in categories if item == "judge_rejected")
+    invalid_outputs = sum(1 for item in categories if item == "invalid_output")
+    model_failures = sum(1 for item in categories if item == "model_failure")
+    no_prediction = total - accepted
+    unclassified = no_prediction - (judge_rejections + invalid_outputs + model_failures)
+    # The accepted-prediction cells must account for exactly the accepted
+    # predictions; false-positive counts are used (not false negatives) because
+    # a false negative also includes a missing prediction, which is reported
+    # separately instead of being forced into a matrix cell.
+    matrix_total = (
+        approve_metrics.true_positives
+        + flag_metrics.false_positives
+        + approve_metrics.false_positives
+        + flag_metrics.true_positives
+    )
+    _validate_accounting(
+        total=total,
+        accepted=accepted,
+        no_prediction=no_prediction,
+        unclassified=unclassified,
+        matrix_total=matrix_total,
+    )
 
     return EvaluationReport(
         name=name,
@@ -283,10 +435,14 @@ def evaluate_program(
         total=total,
         structurally_valid=sum(1 for outcome in outcomes if outcome.structurally_valid),
         invalid=sum(1 for outcome in outcomes if not outcome.structurally_valid),
-        accepted=sum(1 for outcome in outcomes if outcome.accepted),
+        accepted=accepted,
         correct=correct,
         incorrect=total - correct,
-        judge_rejections=sum(1 for outcome in outcomes if not outcome.accepted),
+        judge_rejections=judge_rejections,
+        invalid_outputs=invalid_outputs,
+        model_failures=model_failures,
+        no_prediction=no_prediction,
+        unclassified_no_prediction=unclassified,
         accuracy=_ratio(correct, total),
         mean_score=(sum(outcome.score for outcome in outcomes) / total) if total else 0.0,
         approve=approve_metrics,

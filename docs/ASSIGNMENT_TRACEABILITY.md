@@ -485,3 +485,64 @@ The dataset, retrieval artifacts, and Neo4j data are not modified.
 
 Module 7 adds no UI, no README change, no caching, no observability, and no new
 dependency. Its tests are offline and deterministic.
+
+## Module 8 status
+
+Module 8 adds the Streamlit transparency UI. It reuses the existing pipeline
+unchanged: `query_all_sources` (Module 5) -> `decide_supplier` with the actual
+orchestration result (Module 6) -> the deterministic judge, and the compiled
+Module 7 student when an artifact exists. The page contains no SQL, FAISS, or
+Neo4j query, no DSPy signature, no judge rule, and no second assessment path.
+
+Evidence:
+
+- **R-22 (implemented; live run is a user action):**
+  `src/supplier_risk/ui/app.py` renders the dashboard: supplier selector,
+  independent source status, the three complete raw contexts, the DSPy verdict,
+  the judge result, the final accepted verdict, the explanation and evidence
+  notes, warnings, and assessment metadata. Raw contexts are shown verbatim in
+  code blocks; failed or empty sources are expanded and labelled.
+- **Application boundary:** `src/supplier_risk/ui/service.py` composes the existing
+  interfaces and returns a typed `AssessmentOutcome` (retrieval result, optional
+  `DecisionResult`, safe `ModelInfo`, warnings, error). It adds no retrieval or
+  decision logic. A failed source, a missing language-model configuration, or an
+  unloadable artifact leaves the retrieved evidence visible and states the real
+  reason; no verdict is fabricated.
+- **Partial failure:** source statuses come straight from
+  `OrchestrationResult` (`ok` / `empty` / `error`) and the UI adds no state of
+  its own. Partial and fully failed retrievals are rendered with their warnings
+  and are never presented as complete.
+- **Student program:** the compiled artifact at
+  `artifacts/optimization/optimized_student.json` is loaded with
+  `load_compiled_student`. When it is absent, the unoptimized Module 6
+  `VerdictGenerator` is used and the UI says so; when it exists but cannot be
+  loaded, no decision is produced and the error is shown. Metadata is read with
+  `read_artifact_metadata`; only model identifiers and artifact facts reach the
+  page.
+- **Secrets and failure handling:** errors pass through
+  `sanitize_error_message`; no `Settings`, API key, `.env` value, or traceback is
+  rendered, and `st.exception` is never used.
+- **Session state:** the selected supplier, the last completed assessment, and a
+  failed assessment message live in `st.session_state`. A change of supplier
+  clears the previous assessment, and ordinary reruns do not re-run retrieval or
+  a model call; only the explicit assessment button does.
+- **Dependency and launch:** Streamlit is declared in `pyproject.toml` and added
+  through `uv lock`; `make ui` runs
+  `uv run --locked streamlit run src/supplier_risk/ui/app.py`. No other target
+  changed.
+- **Tests:** `tests/test_ui_service.py` covers dataset loading, the pipeline
+  call, artifact present/absent/unloadable, missing model configuration, partial
+  retrieval, unknown suppliers, and rejected retrieval results.
+  `tests/test_ui_app.py` uses Streamlit `AppTest` with a deterministic service
+  double to cover rendering, selector population, the explicit action, supplier
+  routing, stale-result clearing, rerun behaviour, all three raw contexts,
+  status display, empty evidence, partial failure, judge rejection, missing
+  decisions, and credential/traceback safety. No test makes a paid model call or
+  needs Neo4j, Docker, or a real model download.
+
+Limitations reported, not hidden: the tests exercise the page through
+`AppTest` with deterministic doubles, so no live Gemini call and no live Neo4j
+traversal was executed for this module; a live assessment remains a user action
+with valid `.env` configuration and running services. Module 8 does not modify
+`README.md`, `.env`, the dataset, retrieval artifacts, Module 7 labels, or any
+existing pipeline behaviour.

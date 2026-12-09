@@ -78,6 +78,10 @@ def test_complete_evidence_produces_a_typed_transparent_decision() -> None:
         "judge_verdict": "APPROVE",
         "triggered_rules": [],
         "reasons": [],
+        "banned_terms": [],
+        "banned_fields": [],
+        "exempted_terms": [],
+        "exemption_reason": None,
     }
 
 

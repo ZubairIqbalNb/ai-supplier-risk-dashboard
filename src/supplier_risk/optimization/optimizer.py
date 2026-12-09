@@ -49,11 +49,17 @@ class OptimizerSettings(BaseModel):
     ``dspy.BootstrapFewShot`` in DSPy 3.x shuffles its own validation split with a
     fixed ``random.Random(0)`` and exposes no seed argument, which is noted in the
     compiled artifact metadata.
+
+    ``max_bootstrapped_demos`` defaults to 6 for the v2 benchmark so the
+    deterministic six-supplier training order can supply a label-balanced
+    demonstration prefix. The accepted count remains the optimizer's decision:
+    a failed bootstrap (metric 0.0, exception, or judge rejection) is skipped, so
+    fewer than six demonstrations can still be accepted.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    max_bootstrapped_demos: int = Field(default=4, ge=0)
+    max_bootstrapped_demos: int = Field(default=6, ge=0)
     max_labeled_demos: int = Field(default=0, ge=0)
     max_rounds: int = Field(default=1, ge=1)
     max_errors: int | None = Field(default=None, ge=1)

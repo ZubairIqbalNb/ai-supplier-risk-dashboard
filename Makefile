@@ -1,4 +1,4 @@
-.PHONY: install lock index graph-ingest sql-build neo4j-up neo4j-down optimize test test-graph test-real-model lint typecheck check v2-manifest v2-generate v2-labels v2-graph-ingest v2-evaluate v2-ablate
+.PHONY: install lock index graph-ingest sql-build neo4j-up neo4j-down optimize ui ui-v2 test test-graph test-real-model lint typecheck check v2-manifest v2-generate v2-labels v2-graph-ingest v2-evaluate v2-ablate
 
 install:
 	uv sync --locked --group dev
@@ -45,6 +45,22 @@ v2-evaluate:
 
 v2-ablate:
 	uv run --locked python -m supplier_risk.optimization.cli_v2 evaluate --mode uncompiled
+
+# Module 8: launch the Streamlit transparency UI through the project environment.
+# It loads the v1 compiled student by default and says so when that artifact is
+# missing. Set SUPPLIER_RISK_UI_ARTIFACT_DIR / _PROGRAM_FILENAME / _METADATA_FILENAME
+# to load a different compiled artifact; a configured-but-missing artifact is
+# reported as missing, never replaced silently by v1.
+ui:
+	uv run --locked streamlit run src/supplier_risk/ui/app.py
+
+# Module 8 with the v2 compiled student. Same page, same loader, same judge; only
+# the artifact location differs, so the metadata panel reports module7.v2.
+ui-v2:
+	SUPPLIER_RISK_UI_ARTIFACT_DIR=$(CURDIR)/artifacts/optimization_v2 \
+	SUPPLIER_RISK_UI_PROGRAM_FILENAME=optimized_student_v2.json \
+	SUPPLIER_RISK_UI_METADATA_FILENAME=optimized_student_v2.metadata.json \
+	uv run --locked streamlit run src/supplier_risk/ui/app.py
 
 test:
 	uv run --locked pytest -q

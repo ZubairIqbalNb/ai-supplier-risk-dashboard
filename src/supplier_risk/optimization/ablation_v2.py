@@ -27,13 +27,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from supplier_risk.contracts import Partition
 from supplier_risk.data.contracts_v2 import SupplierDatasetV2
 from supplier_risk.data.generate_v2 import dataset_fingerprint_v2
 from supplier_risk.data.manifest_v2 import ManifestV2
-from supplier_risk.decision.errors import DecisionError
+from supplier_risk.decision.errors import DecisionError, sanitize_error_message
+from supplier_risk.decision.judge import METRIC_POLICY_VERSION, judge_verdict
 from supplier_risk.decision.verdict import Verdict, parse_verdict_payload
 from supplier_risk.optimization.errors import OptimizationError
 from supplier_risk.optimization.evaluation import EvaluationReport, evaluate_program
@@ -110,13 +111,53 @@ BENCHMARK_LIMITATIONS: Final[tuple[str, ...]] = (
 
 @dataclass(frozen=True, slots=True)
 class ScenarioCase:
-    """One supplier's outcome under one source configuration."""
+    """One supplier's outcome under one source configuration.
+
+    ``correct`` is verdict correctness only. ``source_citations`` records which
+    source tags appear in the validated findings/rationale; it is citation
+    presence, not evidence that the source caused the verdict.
+    """
 
     supplier_id: str
     expected_verdict: Verdict
     predicted_verdict: Verdict | None
     accepted: bool
     correct: bool
+    judge_verdict: Verdict | None = None
+    structurally_valid: bool = True
+    triggered_rules: tuple[str, ...] = ()
+    judge_reasons: tuple[str, ...] = ()
+    no_prediction_reason: str | None = None
+    rationale: str | None = None
+    findings: tuple[str, ...] = ()
+    missing_evidence: tuple[str, ...] = ()
+    source_citations: tuple[str, ...] = ()
+    source_statuses: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        statuses = dict(self.source_statuses)
+        citations = set(self.source_citations)
+        return {
+            "supplier_id": self.supplier_id,
+            "expected_verdict": self.expected_verdict,
+            "predicted_verdict": self.predicted_verdict,
+            "judge_verdict": self.judge_verdict,
+            "structurally_valid": self.structurally_valid,
+            "accepted": self.accepted,
+            "correct": self.correct,
+            "no_prediction_reason": self.no_prediction_reason,
+            "triggered_rules": list(self.triggered_rules),
+            "judge_reasons": list(self.judge_reasons),
+            "rationale": self.rationale,
+            "findings": list(self.findings),
+            "missing_evidence": list(self.missing_evidence),
+            "source_citations": {
+                name: name in citations for name in ("sql", "faiss", "graph")
+            },
+            "source_statuses": {
+                name: statuses.get(name) for name in ("sql", "faiss", "graph")
+            },
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,16 +182,7 @@ class ScenarioResult:
             "sources": list(self.sources),
             "partition": self.partition,
             **report_summary(self.report),
-            "cases": [
-                {
-                    "supplier_id": case.supplier_id,
-                    "expected_verdict": case.expected_verdict,
-                    "predicted_verdict": case.predicted_verdict,
-                    "accepted": case.accepted,
-                    "correct": case.correct,
-                }
-                for case in self.cases
-            ],
+            "cases": [case.to_dict() for case in self.cases],
         }
 
 
@@ -179,6 +211,7 @@ class AblationReport:
             "partition": self.partition,
             "manifest_version": self.manifest_version,
             "label_policy": self.label_policy,
+            "judge_policy_version": METRIC_POLICY_VERSION,
             "dataset_fingerprint": self.dataset_fingerprint,
             "scenarios": [scenario.to_dict() for scenario in self.scenarios],
             "decisive_case_observations": self.decisive_cases,
@@ -186,6 +219,21 @@ class AblationReport:
                 "graph": 1,
                 "faiss": 1,
                 "sql": 1,
+            },
+            "interpretation": {
+                "verdict_correctness": (
+                    "correct compares the accepted, judge-validated verdict with the "
+                    "gold label"
+                ),
+                "citation_presence": (
+                    "source_citations records whether a [SQL]/[FAISS]/[GRAPH] tag "
+                    "appears in the validated findings or rationale; it is not proof "
+                    "that the source was used"
+                ),
+                "source_necessity": (
+                    "an accuracy change under ablation is not by itself evidence of "
+                    "source necessity or causal contribution"
+                ),
             },
             "limitations": list(self.limitations),
         }
@@ -199,6 +247,16 @@ def _outcome_cases(report: EvaluationReport) -> tuple[ScenarioCase, ...]:
             predicted_verdict=outcome.predicted_verdict,
             accepted=outcome.accepted,
             correct=outcome.correct,
+            judge_verdict=outcome.judge_verdict,
+            structurally_valid=outcome.structurally_valid,
+            triggered_rules=outcome.triggered_rules,
+            judge_reasons=outcome.judge_reasons,
+            no_prediction_reason=outcome.prediction_category,
+            rationale=outcome.rationale,
+            findings=outcome.findings,
+            missing_evidence=outcome.missing_evidence,
+            source_citations=outcome.source_citations,
+            source_statuses=outcome.source_statuses,
         )
         for outcome in report.outcomes
     )
@@ -326,11 +384,38 @@ def run_ablation(
 def report_summary(report: EvaluationReport) -> dict[str, object]:
     """Return an auditable metric summary, including the accuracy fraction.
 
+    The confusion matrix counts **accepted predictions only**. A rejected or
+    invalid prediction is not forced into a matrix cell; it appears in
+    ``no_prediction`` and in exactly one of ``judge_rejections``,
+    ``invalid_outputs``, or ``model_failures``.
+
     Per-class precision/recall/F1 keep their undefined values as ``None``, and
     macro-F1 is ``None`` when either class F1 is undefined.
     """
     approve = report.approve
     flag = report.flag
+    matrix: dict[str, dict[str, int]] = {
+        "expected_APPROVE": {"APPROVE": 0, "FLAG": 0},
+        "expected_FLAG": {"APPROVE": 0, "FLAG": 0},
+    }
+    no_prediction_by_expected = {"APPROVE": 0, "FLAG": 0}
+    for outcome in report.outcomes:
+        row = f"expected_{outcome.expected_verdict}"
+        if not outcome.accepted:
+            no_prediction_by_expected[outcome.expected_verdict] += 1
+            continue
+        predicted = outcome.predicted_verdict
+        if predicted is None:  # pragma: no cover - accepted implies a verdict
+            raise ValueError(
+                f"{outcome.supplier_id} was accepted without a validated verdict"
+            )
+        matrix[row][predicted] += 1
+
+    if sum(sum(row.values()) for row in matrix.values()) != report.accepted:
+        raise ValueError(
+            "confusion matrix does not reconcile with the accepted prediction count"
+        )
+
     return {
         "total": report.total,
         "correct": report.correct,
@@ -340,18 +425,15 @@ def report_summary(report: EvaluationReport) -> dict[str, object]:
         "accuracy_denominator": report.total,
         "structurally_valid": report.structurally_valid,
         "invalid": report.invalid,
+        "accepted_predictions": report.accepted,
+        "no_prediction": report.no_prediction,
+        "no_prediction_by_expected": no_prediction_by_expected,
         "judge_rejections": report.judge_rejections,
+        "invalid_outputs": report.invalid_outputs,
+        "model_failures": report.model_failures,
+        "unclassified_no_prediction": report.unclassified_no_prediction,
         "macro_f1": report.macro_f1,
-        "confusion_matrix": {
-            "expected_APPROVE": {
-                "APPROVE": approve.true_positives,
-                "FLAG": approve.false_negatives,
-            },
-            "expected_FLAG": {
-                "APPROVE": flag.false_positives,
-                "FLAG": flag.true_positives,
-            },
-        },
+        "confusion_matrix": matrix,
         "classes": {
             "APPROVE": approve.to_dict(),
             "FLAG": flag.to_dict(),
@@ -359,51 +441,146 @@ def report_summary(report: EvaluationReport) -> dict[str, object]:
     }
 
 
+RunOutcome = Literal["accepted", "judge_rejected", "invalid_output", "model_failure"]
+
+
+@dataclass(frozen=True, slots=True)
+class StabilityRun:
+    """One stability run's classified outcome.
+
+    A failed call, an invalid payload, a judge rejection, and an accepted verdict
+    are four different observations. Collapsing them into ``None`` is what made a
+    program that failed every run look stable.
+    """
+
+    outcome: RunOutcome
+    verdict: Verdict | None = None
+    rationale: str | None = None
+    findings: tuple[str, ...] = ()
+    missing_evidence: tuple[str, ...] = ()
+    triggered_rules: tuple[str, ...] = ()
+    reason: str | None = None
+
+    def evidence_signature(
+        self,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
+        """Return comparable evidence, or ``None`` when none is available."""
+        if self.rationale is None or not self.findings:
+            return None
+        return (self.rationale, self.findings, self.missing_evidence)
+
+
 @dataclass(frozen=True, slots=True)
 class SupplierStability:
-    """Per-supplier verdict and evidence stability across repeated runs."""
+    """Per-supplier execution and stability across repeated runs.
+
+    Stability is computed only over accepted verdicts. ``verdict_stable`` and
+    ``evidence_stable`` are ``None`` when fewer than two accepted runs exist, so
+    a supplier can never be reported stable because every run failed.
+    """
 
     supplier_id: str
-    verdicts: tuple[Verdict | None, ...]
-    verdict_stable: bool
-    evidence_stable: bool
+    runs: int
+    successful_calls: int
+    accepted_runs: int
+    failed_calls: int
+    invalid_outputs: int
+    judge_rejections: int
+    verdicts: tuple[Verdict, ...]
+    verdict_stable: bool | None
+    evidence_stable: bool | None
+    evaluable: bool
+    complete: bool
+
+    @property
+    def partial(self) -> bool:
+        """True when at least one run did not produce an accepted verdict."""
+        return not self.complete
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "supplier_id": self.supplier_id,
+            "runs": self.runs,
+            "successful_calls": self.successful_calls,
+            "accepted_runs": self.accepted_runs,
+            "failed_calls": self.failed_calls,
+            "invalid_outputs": self.invalid_outputs,
+            "judge_rejections": self.judge_rejections,
+            "verdicts": list(self.verdicts),
+            "verdict_stable": self.verdict_stable,
+            "evidence_stable": self.evidence_stable,
+            "evaluable": self.evaluable,
+            "unevaluable": not self.evaluable,
+            "complete": self.complete,
+            "partial": self.partial,
+        }
+
+
+def _aggregate_stability(values: Sequence[bool | None]) -> bool | None:
+    """Return True/False only when every supplier's value is known."""
+    if not values:
+        return None
+    if any(value is None for value in values):
+        return None
+    return all(values)
 
 
 @dataclass(frozen=True, slots=True)
 class StabilityReport:
-    """Verdict stability and evidence/reasoning stability, reported separately."""
+    """Execution-aware stability, with verdict and evidence kept separate."""
 
     runs: int
     suppliers: tuple[SupplierStability, ...]
 
     @property
-    def verdict_stable(self) -> bool:
-        return all(item.verdict_stable for item in self.suppliers)
+    def verdict_stable(self) -> bool | None:
+        return _aggregate_stability([item.verdict_stable for item in self.suppliers])
 
     @property
-    def evidence_stable(self) -> bool:
-        return all(item.evidence_stable for item in self.suppliers)
+    def evidence_stable(self) -> bool | None:
+        return _aggregate_stability([item.evidence_stable for item in self.suppliers])
+
+    @property
+    def complete(self) -> bool:
+        return all(item.complete for item in self.suppliers)
+
+    @property
+    def evaluable_suppliers(self) -> int:
+        return sum(1 for item in self.suppliers if item.evaluable)
+
+    @property
+    def accepted_runs(self) -> int:
+        return sum(item.accepted_runs for item in self.suppliers)
+
+    @property
+    def failed_calls(self) -> int:
+        return sum(item.failed_calls for item in self.suppliers)
+
+    @property
+    def invalid_outputs(self) -> int:
+        return sum(item.invalid_outputs for item in self.suppliers)
+
+    @property
+    def judge_rejections(self) -> int:
+        return sum(item.judge_rejections for item in self.suppliers)
 
     def to_dict(self) -> dict[str, object]:
         return {
             "runs": self.runs,
             "verdict_stable": self.verdict_stable,
             "evidence_stable": self.evidence_stable,
-            "suppliers": [
-                {
-                    "supplier_id": item.supplier_id,
-                    "verdicts": list(item.verdicts),
-                    "verdict_stable": item.verdict_stable,
-                    "evidence_stable": item.evidence_stable,
-                }
-                for item in self.suppliers
-            ],
+            "complete": self.complete,
+            "evaluable_suppliers": self.evaluable_suppliers,
+            "accepted_runs": self.accepted_runs,
+            "failed_calls": self.failed_calls,
+            "invalid_outputs": self.invalid_outputs,
+            "judge_rejections": self.judge_rejections,
+            "suppliers": [item.to_dict() for item in self.suppliers],
         }
 
 
-def _run_once(
-    program: Program, example: LabeledDecisionExample
-) -> tuple[Verdict | None, tuple[str, tuple[str, ...], tuple[str, ...]] | None]:
+def _run_once(program: Program, example: LabeledDecisionExample) -> StabilityRun:
+    """Run one example once and classify the outcome without losing the reason."""
     retrieval = example.retrieval
     try:
         payload = program(
@@ -411,16 +588,32 @@ def _run_once(
             faiss_context=retrieval.faiss.context,
             graph_context=retrieval.graph.context,
         )
-    except Exception:  # noqa: BLE001 - a failed call is an unstable observation
-        return None, None
+    except Exception as error:  # noqa: BLE001 - a failed call is an observation
+        return StabilityRun(
+            "model_failure",
+            reason=f"{type(error).__name__}: {sanitize_error_message(str(error))}",
+        )
     try:
         verdict = parse_verdict_payload(payload)
-    except DecisionError:
-        return None, None
-    return verdict.verdict, (
-        verdict.rationale,
-        verdict.findings,
-        verdict.missing_evidence,
+    except DecisionError as error:
+        return StabilityRun("invalid_output", reason=sanitize_error_message(str(error)))
+
+    judgment = judge_verdict(
+        verdict, retrieval, requested_supplier_id=example.supplier_id
+    )
+    if not judgment.passed:
+        return StabilityRun(
+            "judge_rejected",
+            verdict=verdict.verdict,
+            triggered_rules=tuple(str(rule) for rule in judgment.triggered_rules),
+            reason="; ".join(judgment.reasons) or None,
+        )
+    return StabilityRun(
+        "accepted",
+        verdict=verdict.verdict,
+        rationale=verdict.rationale,
+        findings=verdict.findings,
+        missing_evidence=verdict.missing_evidence,
     )
 
 
@@ -430,28 +623,56 @@ def run_stability(
     example_set: V2ExampleSet,
     runs: int = 3,
 ) -> StabilityReport:
-    """Run the same held-out evaluation repeatedly, separating two stabilities.
+    """Run the same held-out evaluation repeatedly, separating the observations.
 
-    A stable verdict does not imply stable evidence: the verdict is compared on
-    its own, and the rationale, findings, and missing-evidence list are compared
-    separately.
+    A stable verdict does not imply stable evidence, and neither is inferred from
+    failed or rejected runs. Stability is computed only over accepted verdicts;
+    when fewer than two accepted runs exist the result is ``None`` and the
+    supplier is reported with its failure/invalid/rejection counts.
     """
     if runs < 2:
         raise OptimizationError("stability requires at least two runs")
     suppliers: list[SupplierStability] = []
     for example in example_set.examples:
-        verdicts: list[Verdict | None] = []
-        evidence: list[tuple[str, tuple[str, ...], tuple[str, ...]] | None] = []
-        for _ in range(runs):
-            verdict, payload = _run_once(program, example)
-            verdicts.append(verdict)
-            evidence.append(payload)
+        observations = [_run_once(program, example) for _ in range(runs)]
+        accepted = [item for item in observations if item.outcome == "accepted"]
+        verdicts = tuple(
+            cast(Verdict, item.verdict) for item in accepted if item.verdict is not None
+        )
+        signatures = [item.evidence_signature() for item in accepted]
+        comparable = [item for item in signatures if item is not None]
+        verdict_stable: bool | None
+        if len(verdicts) < 2:
+            verdict_stable = None
+        else:
+            verdict_stable = len(set(verdicts)) == 1
+        evidence_stable: bool | None
+        if len(comparable) < 2 or len(comparable) != len(signatures):
+            evidence_stable = None
+        else:
+            evidence_stable = all(item == comparable[0] for item in comparable)
         suppliers.append(
             SupplierStability(
                 supplier_id=example.supplier_id,
-                verdicts=tuple(verdicts),
-                verdict_stable=len(set(verdicts)) == 1,
-                evidence_stable=all(item == evidence[0] for item in evidence),
+                runs=runs,
+                successful_calls=sum(
+                    1 for item in observations if item.outcome != "model_failure"
+                ),
+                accepted_runs=len(accepted),
+                failed_calls=sum(
+                    1 for item in observations if item.outcome == "model_failure"
+                ),
+                invalid_outputs=sum(
+                    1 for item in observations if item.outcome == "invalid_output"
+                ),
+                judge_rejections=sum(
+                    1 for item in observations if item.outcome == "judge_rejected"
+                ),
+                verdicts=verdicts,
+                verdict_stable=verdict_stable,
+                evidence_stable=evidence_stable,
+                evaluable=bool(accepted),
+                complete=len(accepted) == runs,
             )
         )
     return StabilityReport(runs=runs, suppliers=tuple(suppliers))

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from supplier_risk.decision.judge import JudgeResult, judge_payload
-from supplier_risk.decision.verdict import VERDICT_VALUES, Verdict
+from supplier_risk.decision.verdict import VERDICT_VALUES, SupplierRiskVerdict, Verdict
 from supplier_risk.optimization.errors import OptimizationError
 from supplier_risk.orchestration.result import OrchestrationResult
 
@@ -59,6 +59,14 @@ class DecisionMetricResult:
     score: float
     triggered_rules: tuple[str, ...]
     reasons: tuple[str, ...]
+    banned_terms: tuple[str, ...] = ()
+    banned_fields: tuple[str, ...] = ()
+    exempted_terms: tuple[str, ...] = ()
+    exemption_reason: str | None = None
+    # The validated verdict, kept so evaluation can persist its grounded prose
+    # without parsing the raw model payload a second time. ``None`` when the
+    # payload did not satisfy the contract.
+    verdict: SupplierRiskVerdict | None = None
 
 
 def _field(example: object, name: str) -> object:
@@ -120,6 +128,11 @@ def evaluate_decision(example: object, prediction: object) -> DecisionMetricResu
         score=SCORE_CORRECT if correct else SCORE_OTHERWISE,
         triggered_rules=judgment.triggered_rules,
         reasons=judgment.reasons,
+        banned_terms=judgment.banned_terms,
+        banned_fields=judgment.banned_fields,
+        exempted_terms=judgment.exempted_terms,
+        exemption_reason=judgment.exemption_reason,
+        verdict=judgment.verdict,
     )
 
 

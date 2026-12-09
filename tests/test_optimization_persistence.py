@@ -9,6 +9,7 @@ clearly.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,8 @@ import pytest
 from dspy.utils.dummies import DummyLM
 
 from supplier_risk.data.generate import build_dataset
+from supplier_risk.data.generate_v2 import build_v2_dataset, dataset_fingerprint_v2
+from supplier_risk.data.manifest_v2 import load_default_manifest, manifest_fingerprint
 from supplier_risk.decision.lm import RoleLanguageModels
 from supplier_risk.decision.module import VerdictGenerator
 from supplier_risk.optimization.errors import ArtifactError
@@ -26,10 +29,19 @@ from supplier_risk.optimization.examples import (
     LabeledDecisionExample,
     dataset_fingerprint,
 )
+from supplier_risk.optimization.examples_v2 import TRAINING_SELECTION_ORDER
+from supplier_risk.optimization.labels_v2 import label_policy_description_v2
 from supplier_risk.optimization.optimizer import OptimizerSettings
 from supplier_risk.optimization.persistence import (
     ARTIFACT_VERSION,
+    ARTIFACT_VERSION_V2,
+    METADATA_FILENAME,
+    PROGRAM_FILENAME,
+    V2_METADATA_FILENAME,
+    V2_PROGRAM_FILENAME,
+    artifact_sha256,
     build_artifact_metadata,
+    count_demonstrations,
     load_and_verify,
     load_compiled_student,
     read_artifact_metadata,
@@ -179,6 +191,52 @@ def test_missing_metadata_fails_clearly(tmp_path: Path) -> None:
         read_artifact_metadata(tmp_path / "nope.json")
 
 
+def test_v2_artifact_names_are_distinct_from_the_v1_names() -> None:
+    assert V2_PROGRAM_FILENAME != PROGRAM_FILENAME
+    assert V2_METADATA_FILENAME != METADATA_FILENAME
+    assert ARTIFACT_VERSION_V2 != ARTIFACT_VERSION
+
+
+def test_v2_metadata_records_the_additive_benchmark_identity(tmp_path: Path) -> None:
+    manifest = load_default_manifest()
+    dataset = build_v2_dataset(manifest)
+    metadata = build_artifact_metadata(
+        lms=_lms(),
+        settings=OptimizerSettings(),
+        dataset=dataset,
+        dataset_fingerprint=dataset_fingerprint_v2(dataset),
+        partitions={"train": ["SUP-001"], "dev": ["SUP-015"], "held_out": ["SUP-019"]},
+        program_filename=V2_PROGRAM_FILENAME,
+        artifact_version=ARTIFACT_VERSION_V2,
+        label_policy=label_policy_description_v2(),
+        manifest_version=manifest.manifest_version,
+        manifest_fingerprint=manifest_fingerprint(manifest),
+        compiled_at="2026-12-06T00:00:00+00:00",
+    )
+
+    saved = save_compiled_student(
+        _compiled_program(),
+        metadata,
+        directory=tmp_path,
+        metadata_filename=V2_METADATA_FILENAME,
+    )
+    loaded = read_artifact_metadata(saved.metadata_path)
+
+    assert saved.program_path.name == V2_PROGRAM_FILENAME
+    assert saved.metadata_path.name == V2_METADATA_FILENAME
+    assert loaded.artifact_version == ARTIFACT_VERSION_V2
+    assert loaded.dataset_schema_version == "module2.v2"
+    assert loaded.manifest_version == "module7.manifest.v2"
+    assert loaded.manifest_fingerprint == manifest_fingerprint(manifest)
+    assert loaded.label_policy["policy_version"] == "module7.labels.v2"
+    # The v1 metadata document still validates: the v2 fields are additive.
+    assert read_artifact_metadata(
+        save_compiled_student(_compiled_program(), _metadata(tmp_path), directory=tmp_path).metadata_path
+    ).manifest_version is None
+    # A v2 artifact is loadable by the same DSPy state loader.
+    assert isinstance(load_compiled_student(saved.program_path), VerdictGenerator)
+
+
 def test_loaded_program_runs_a_representative_input(tmp_path: Path) -> None:
     saved = save_compiled_student(_compiled_program(), _metadata(tmp_path), directory=tmp_path)
     example = LabeledDecisionExample(
@@ -204,3 +262,84 @@ def test_loaded_program_runs_a_representative_input(tmp_path: Path) -> None:
 
     assert verdict.supplier_id == "SUP-019"
     assert verdict.verdict == "FLAG"
+
+
+def test_v2_metadata_records_selection_policy_and_provenance(tmp_path: Path) -> None:
+    manifest = load_default_manifest()
+    dataset = build_v2_dataset(manifest)
+    provenance = {
+        "git_head_sha": "abc123",
+        "git_working_tree_dirty": True,
+        "working_tree_fingerprint": "f" * 64,
+        "python_version": "3.12.0",
+        "dspy_version": "3.4.1",
+        "package_versions": {"dspy": "3.4.1", "pydantic": "2.11.0"},
+    }
+    metadata = build_artifact_metadata(
+        lms=_lms(),
+        settings=OptimizerSettings(max_bootstrapped_demos=6),
+        dataset=dataset,
+        dataset_fingerprint=dataset_fingerprint_v2(dataset),
+        partitions={
+            "train": list(TRAINING_SELECTION_ORDER),
+            "dev": ["SUP-015"],
+            "held_out": ["SUP-019"],
+        },
+        program_filename=V2_PROGRAM_FILENAME,
+        artifact_version=ARTIFACT_VERSION_V2,
+        label_policy=label_policy_description_v2(),
+        manifest_version=manifest.manifest_version,
+        manifest_fingerprint=manifest_fingerprint(manifest),
+        judge_policy_version="module7.metrics.v2",
+        dataset_path="data/generated/suppliers.v2.json",
+        manifest_path="src/supplier_risk/data/manifest/archetypes.v2.yaml",
+        training_selection_order=list(TRAINING_SELECTION_ORDER),
+        requested_max_bootstrapped_demos=6,
+        actual_demonstration_count=4,
+        provenance=provenance,
+        compiled_at="2026-12-06T00:00:00+00:00",
+    )
+
+    saved = save_compiled_student(
+        _compiled_program(),
+        metadata,
+        directory=tmp_path,
+        metadata_filename=V2_METADATA_FILENAME,
+    )
+    loaded = read_artifact_metadata(saved.metadata_path)
+
+    assert loaded.judge_policy_version == "module7.metrics.v2"
+    assert loaded.training_selection_order == list(TRAINING_SELECTION_ORDER)
+    assert loaded.requested_max_bootstrapped_demos == 6
+    assert loaded.actual_demonstration_count == 4
+    assert loaded.dataset_path == "data/generated/suppliers.v2.json"
+    assert loaded.manifest_path.endswith("archetypes.v2.yaml")
+    assert loaded.provenance == provenance
+    combined = saved.program_path.read_text() + saved.metadata_path.read_text()
+    assert SENTINEL not in combined
+    assert "api_key" not in combined.lower()
+
+
+def test_demonstration_count_and_artifact_hash(tmp_path: Path) -> None:
+    program = _compiled_program()
+
+    assert count_demonstrations(program) == 1
+
+    saved = save_compiled_student(program, _metadata(tmp_path), directory=tmp_path)
+    expected = hashlib.sha256(saved.program_path.read_bytes()).hexdigest()
+
+    assert artifact_sha256(saved.program_path) == expected
+    assert len(expected) == 64
+
+
+def test_v1_metadata_still_loads_without_the_new_provenance_fields(tmp_path: Path) -> None:
+    metadata = _metadata(tmp_path)
+
+    assert metadata.judge_policy_version is None
+    assert metadata.training_selection_order is None
+    assert metadata.requested_max_bootstrapped_demos is None
+    assert metadata.actual_demonstration_count is None
+    assert metadata.provenance is None
+
+    saved = save_compiled_student(_compiled_program(), metadata, directory=tmp_path)
+    assert read_artifact_metadata(saved.metadata_path) == metadata

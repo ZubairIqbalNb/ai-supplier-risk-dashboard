@@ -46,7 +46,9 @@ from supplier_risk.data.manifest_v2 import (
     DEFAULT_MANIFEST_PATH,
     ManifestV2,
     load_manifest,
+    manifest_fingerprint,
 )
+from supplier_risk.decision.judge import METRIC_POLICY_VERSION
 from supplier_risk.decision.lm import RoleLanguageModels, build_role_language_models
 from supplier_risk.decision.module import VerdictGenerator
 from supplier_risk.graph.ingest_v2 import main as graph_ingest_main
@@ -55,6 +57,7 @@ from supplier_risk.optimization.ablation_v2 import (
     BENCHMARK_LIMITATIONS,
     AblationReport,
     StabilityReport,
+    report_summary,
     run_ablation,
     run_stability,
 )
@@ -73,6 +76,19 @@ from supplier_risk.optimization.optimizer import (
     DEFAULT_OPTIMIZER_NAME,
     OptimizerSettings,
     optimize_student,
+)
+from supplier_risk.optimization.persistence import (
+    ARTIFACT_VERSION_V2,
+    V2_METADATA_FILENAME,
+    V2_PROGRAM_FILENAME,
+    artifact_sha256,
+    build_artifact_metadata,
+    count_demonstrations,
+    save_compiled_student,
+)
+from supplier_risk.optimization.provenance import (
+    SourceProvenance,
+    collect_source_provenance,
 )
 
 RESULTS_FILENAME = "evaluation_results_v2.json"
@@ -131,22 +147,57 @@ def _evaluate(
         return evaluate_program(program, cast(ExampleSet, example_set), name=name)
 
 
+def _evaluation_partitions(mode: str) -> list[str]:
+    """Return the partitions a run mode evaluates, for the metadata record."""
+    if mode == "compiled":
+        return ["held_out", "dev"]
+    if mode == "uncompiled":
+        return ["held_out", "pooled"]
+    return ["held_out", "dev", "pooled"]
+
+
+def _provenance_payload(
+    provenance: SourceProvenance | dict[str, object] | None,
+) -> dict[str, object]:
+    """Return a JSON-compatible provenance mapping, collecting it when omitted."""
+    if provenance is None:
+        return collect_source_provenance().to_dict()
+    if isinstance(provenance, SourceProvenance):
+        return provenance.to_dict()
+    return dict(provenance)
+
+
 def _metadata(
     *,
     dataset: SupplierDatasetV2,
     manifest: ManifestV2,
     lms: RoleLanguageModels,
     config: RunConfig,
+    dataset_path: Path | None = None,
+    manifest_path: Path | None = None,
+    provenance: SourceProvenance | dict[str, object] | None = None,
 ) -> dict[str, object]:
+    """Return the non-secret metadata recorded alongside evaluation results.
+
+    ``manifest_schema_version`` is the manifest's own schema version and
+    ``dataset_schema_version`` is the dataset's; they are independent fields.
+    """
     return {
+        "artifact_version": ARTIFACT_VERSION_V2,
         "manifest_version": manifest.manifest_version,
-        "manifest_schema_version": dataset.schema_version,
+        "manifest_schema_version": manifest.schema_version,
+        "dataset_schema_version": dataset.schema_version,
         "manifest_label_policy": manifest.label_policy,
         "manifest_fingerprint": dataset.manifest_fingerprint,
         "dataset_seed": dataset.seed,
         "dataset_fingerprint": dataset_fingerprint_v2(dataset),
+        "dataset_path": None if dataset_path is None else str(dataset_path),
+        "manifest_path": None if manifest_path is None else str(manifest_path),
         "label_policy": label_policy_description_v2(),
+        "judge_policy_version": METRIC_POLICY_VERSION,
         "model": lms.masked(),
+        "provenance": _provenance_payload(provenance),
+        "evaluation_partitions": _evaluation_partitions(config.mode),
         "run": config.to_dict(),
         "limitations": list(BENCHMARK_LIMITATIONS),
     }
@@ -191,6 +242,9 @@ def run_compiled(
     lms: RoleLanguageModels,
     config: RunConfig,
     artifact_dir: Path,
+    dataset_path: Path | None = None,
+    manifest_path: Path | None = None,
+    provenance: SourceProvenance | dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Compile with BootstrapFewShot on train, then evaluate held_out only."""
     example_sets = build_v2_partition_examples(
@@ -210,9 +264,11 @@ def run_compiled(
     program = _with_lm(compiled, lms.student)
 
     held_out = example_sets["held_out"]
+    dev_set = example_sets["dev"]
     baseline = _evaluate(VerdictGenerator(), held_out, lms.student, name="baseline")
     optimized = _evaluate(compiled, held_out, lms.student, name="compiled")
-    dev_baseline = _evaluate(VerdictGenerator(), example_sets["dev"], lms.student, name="baseline")
+    dev_baseline = _evaluate(VerdictGenerator(), dev_set, lms.student, name="baseline")
+    dev_compiled = _evaluate(compiled, dev_set, lms.student, name="compiled")
 
     ablations: AblationReport = run_ablation(
         dataset=dataset,
@@ -228,21 +284,77 @@ def run_compiled(
     )
 
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    program_path = artifact_dir / "optimized_student_v2.json"
-    compiled.save(str(program_path))
+    metadata = build_artifact_metadata(
+        lms=lms,
+        settings=config.settings,
+        dataset=dataset,
+        dataset_fingerprint=dataset_fingerprint_v2(dataset),
+        partitions={
+            "train": list(example_sets["train"].supplier_ids),
+            "dev": list(dev_set.supplier_ids),
+            "held_out": list(held_out.supplier_ids),
+        },
+        metrics={
+            "held_out": {
+                "baseline": report_summary(baseline),
+                "compiled": report_summary(optimized),
+            },
+            "dev": {
+                "baseline": report_summary(dev_baseline),
+                "compiled": report_summary(dev_compiled),
+            },
+        },
+        program_filename=V2_PROGRAM_FILENAME,
+        artifact_version=ARTIFACT_VERSION_V2,
+        label_policy=label_policy_description_v2(),
+        manifest_version=manifest.manifest_version,
+        manifest_fingerprint=manifest_fingerprint(manifest),
+        judge_policy_version=METRIC_POLICY_VERSION,
+        dataset_path=None if dataset_path is None else str(dataset_path),
+        manifest_path=None if manifest_path is None else str(manifest_path),
+        training_selection_order=list(example_sets["train"].supplier_ids),
+        requested_max_bootstrapped_demos=config.settings.max_bootstrapped_demos,
+        actual_demonstration_count=count_demonstrations(compiled),
+        provenance=_provenance_payload(provenance),
+    )
+    saved = save_compiled_student(
+        compiled, metadata, directory=artifact_dir, metadata_filename=V2_METADATA_FILENAME
+    )
 
     return {
         "scope": (
-            "Compiled: held_out only. Train and dev were seen during compilation, "
-            "and ablating a source afterwards can create a distribution shift."
+            "Compiled: held_out only for ablations. Train and dev were seen during "
+            "compilation, and ablating a source afterwards can create a distribution "
+            "shift. Dev is reported for both programs as a second, independent view."
         ),
         "train_supplier_ids": list(example_sets["train"].supplier_ids),
-        "dev_supplier_ids": list(example_sets["dev"].supplier_ids),
+        "dev_supplier_ids": list(dev_set.supplier_ids),
         "held_out_supplier_ids": list(held_out.supplier_ids),
         "held_out_baseline": baseline.to_dict(),
         "held_out_compiled": optimized.to_dict(),
         "dev_baseline": dev_baseline.to_dict(),
-        "compiled_artifact": str(program_path),
+        "dev_compiled": dev_compiled.to_dict(),
+        "compiled_artifact": str(saved.program_path),
+        "compiled_metadata": str(saved.metadata_path),
+        "artifact_identity": {
+            "artifact_version": metadata.artifact_version,
+            "manifest_version": metadata.manifest_version,
+            "manifest_fingerprint": metadata.manifest_fingerprint,
+            "dataset_fingerprint": metadata.dataset_fingerprint,
+            "dataset_schema_version": metadata.dataset_schema_version,
+            "teacher_model": metadata.teacher_model,
+            "student_model": metadata.student_model,
+            "optimizer": metadata.optimizer,
+            "optimizer_settings": metadata.optimizer_settings,
+            "compiled_at": metadata.compiled_at,
+            "judge_policy_version": metadata.judge_policy_version,
+            "training_selection_order": metadata.training_selection_order,
+            "requested_max_bootstrapped_demos": (
+                metadata.requested_max_bootstrapped_demos
+            ),
+            "actual_demonstration_count": metadata.actual_demonstration_count,
+            "program_sha256": artifact_sha256(saved.program_path),
+        },
         "ablations": ablations.to_dict(),
         "stability": stability.to_dict(),
     }
@@ -286,7 +398,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     evaluate.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR_V2)
     evaluate.add_argument("--env-file", type=Path, default=Path(".env"))
     evaluate.add_argument("--check-config", action="store_true")
-    evaluate.add_argument("--max-bootstrapped-demos", type=int, default=4)
+    evaluate.add_argument("--max-bootstrapped-demos", type=int, default=6)
     evaluate.add_argument("--max-labeled-demos", type=int, default=0)
     evaluate.add_argument("--max-rounds", type=int, default=1)
     evaluate.add_argument("--optimizer-seed", type=int, default=0)
@@ -389,8 +501,17 @@ def _command_evaluate(args: argparse.Namespace) -> int:
     try:
         manifest = load_manifest(args.manifest)
         dataset = _load_dataset(manifest, args.dataset)
+        provenance = collect_source_provenance()
         results: dict[str, object] = {
-            "metadata": _metadata(dataset=dataset, manifest=manifest, lms=lms, config=config)
+            "metadata": _metadata(
+                dataset=dataset,
+                manifest=manifest,
+                lms=lms,
+                config=config,
+                dataset_path=args.dataset,
+                manifest_path=args.manifest,
+                provenance=provenance,
+            )
         }
         if args.mode in ("uncompiled", "both"):
             results["uncompiled"] = run_uncompiled(
@@ -403,6 +524,9 @@ def _command_evaluate(args: argparse.Namespace) -> int:
                 lms=lms,
                 config=config,
                 artifact_dir=Path(args.artifact_dir),
+                dataset_path=args.dataset,
+                manifest_path=args.manifest,
+                provenance=provenance,
             )
         output = Path(args.artifact_dir) / RESULTS_FILENAME
         output.parent.mkdir(parents=True, exist_ok=True)

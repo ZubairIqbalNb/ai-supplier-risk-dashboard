@@ -47,7 +47,7 @@ def _trainset() -> list[dspy.Example]:
 def test_optimizer_settings_defaults_are_safe() -> None:
     settings = OptimizerSettings()
 
-    assert settings.max_bootstrapped_demos == 4
+    assert settings.max_bootstrapped_demos == 6
     assert settings.max_labeled_demos == 0
     assert settings.max_rounds == 1
     assert settings.max_errors is None
@@ -87,6 +87,15 @@ def test_settings_serialization_is_deterministic() -> None:
         "dev_limit",
         "seed",
     }
+
+
+def test_default_optimizer_wires_six_bootstrapped_demos() -> None:
+    optimizer = build_bootstrap_optimizer(
+        build_decision_metric(), OptimizerSettings(), _lms()
+    )
+
+    assert optimizer.max_bootstrapped_demos == 6
+    assert optimizer.max_labeled_demos == 0
 
 
 def test_build_bootstrap_optimizer_uses_the_real_dspy_optimizer() -> None:

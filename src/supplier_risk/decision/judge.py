@@ -13,7 +13,14 @@ one hard content rule". Structure, required fields, and ranges are enforced by
 payload that fails them as ``decision_invalid``. The hard content rule is the
 banned-word rule the Guide names as its example and that the project's
 traceability register already lists: a verdict may not use terms the three
-evidence stores cannot establish (``BANNED_TERMS`` below).
+evidence stores cannot establish (``BANNED_TERMS`` below). A term is exempted only when the **graph** source
+successfully returned a controlled ``risk_reason`` from the manifest vocabulary
+that states that term. The v2 graph prints ``risk_reason=SANCTIONS_ADJACENT``, so
+a verdict explaining that planted owner-risk fact must not be rejected merely for
+naming it. The exemption is deliberately narrow: SQL or FAISS prose, a failed or
+empty graph source, an ``[GRAPH ERROR]`` marker, and any other banned term never
+authorize one. Every term the controlled vocabulary does not state stays
+hard-prohibited.
 
 Additional evidence rules keep the judge from accepting an approval that the
 retrieval outcome does not support:
@@ -36,6 +43,7 @@ import re
 from dataclasses import dataclass
 from typing import Final, Literal
 
+from supplier_risk.data.contracts_v2 import RISK_REASON_VOCABULARY
 from supplier_risk.decision.errors import DecisionError, sanitize_error_message
 from supplier_risk.decision.verdict import (
     SupplierRiskVerdict,
@@ -43,6 +51,18 @@ from supplier_risk.decision.verdict import (
     parse_verdict_payload,
 )
 from supplier_risk.orchestration.result import SOURCE_ORDER, OrchestrationResult, SourceName
+
+# Identifier for the judge-backed scoring policy. It versions the *metric*: the
+# judge is the metric's authority, so a rule change changes every reported score.
+# ``module7.metrics.v2`` adds the controlled graph risk-reason exemption and the
+# per-term diagnostics. Results produced before it are not comparable.
+METRIC_POLICY_VERSION: Final = "module7.metrics.v2"
+
+# The only field that can authorize a banned-term exemption. The graph store owns
+# owner risk facts and prints them as ``risk_reason=<CODE>``, where ``CODE`` is
+# restricted to ``RISK_REASON_VOCABULARY``.
+_GRAPH_RISK_REASON_PATTERN: Final = re.compile(r"\brisk_reason=([A-Z][A-Z0-9_]*)\b")
+_GRAPH_ERROR_PREFIX: Final = "[GRAPH ERROR]"
 
 JudgeRule = Literal[
     "decision_invalid",
@@ -55,7 +75,8 @@ JudgeRule = Literal[
 
 # The hard content rule. Each term names a claim the SQL, FAISS/BM25, and graph
 # stores cannot establish for this synthetic dataset, or an overclaim about
-# absent evidence. Deliberately over-broad: a single occurrence rejects.
+# absent evidence. Deliberately over-broad: a single occurrence rejects, unless
+# the evidence for this very assessment states the same term.
 BANNED_TERMS: Final[tuple[str, ...]] = (
     "sanction",
     "blacklist",
@@ -66,10 +87,16 @@ BANNED_TERMS: Final[tuple[str, ...]] = (
     "clean record",
 )
 
-_BANNED_PATTERN: Final = re.compile(
-    r"\b(?:" + "|".join(re.escape(term) for term in BANNED_TERMS) + r")",
-    re.IGNORECASE,
-)
+# One pattern per term. A single combined alternation tested once per term
+# reported every banned term as soon as any one of them matched, which made the
+# judge's reason text untrue (one "sanction" was reported as all seven terms).
+_BANNED_PATTERNS: Final[dict[str, re.Pattern[str]]] = {
+    term: re.compile(rf"\b{re.escape(term)}", re.IGNORECASE) for term in BANNED_TERMS
+}
+
+# Field labels used by the diagnostics. Only the two evidence-grounded prose
+# fields are ever scanned.
+_BANNED_FIELD_RATIONALE: Final = "rationale"
 
 # A failed source is acknowledged when a ``missing_evidence`` item names that
 # source. Module 5 names the sources ``sql``/``faiss``/``graph`` and tags their
@@ -83,12 +110,110 @@ _ACKNOWLEDGEMENT_PATTERNS: Final[dict[SourceName, re.Pattern[str]]] = {
 
 
 @dataclass(frozen=True, slots=True)
+class RiskReasonExemption:
+    """Why a banned term was, or was not, exempted by the graph vocabulary."""
+
+    applied: bool
+    risk_reasons: tuple[str, ...]
+    terms: tuple[str, ...]
+    reason: str | None
+
+
+def graph_risk_reasons(retrieval: OrchestrationResult) -> tuple[str, ...]:
+    """Return the controlled ``risk_reason`` codes a successful graph source states.
+
+    Only the graph source may authorize a banned-term exemption, because only the
+    graph store owns owner risk facts. The source must have status ``"ok"`` (an
+    empty or failed source is not evidence), must not carry an ``[GRAPH ERROR]``
+    marker, and every code is restricted to
+    :data:`~supplier_risk.data.contracts_v2.RISK_REASON_VOCABULARY`. Arbitrary
+    prose elsewhere in the context is never inspected.
+    """
+    graph = retrieval.graph
+    if graph.status != "ok":
+        return ()
+    if graph.context.lstrip().upper().startswith(_GRAPH_ERROR_PREFIX):
+        return ()
+    codes: list[str] = []
+    for match in _GRAPH_RISK_REASON_PATTERN.finditer(graph.context):
+        code = match.group(1)
+        if code in RISK_REASON_VOCABULARY and code not in codes:
+            codes.append(code)
+    return tuple(codes)
+
+
+def risk_reason_exemption(
+    verdict: SupplierRiskVerdict, retrieval: OrchestrationResult
+) -> RiskReasonExemption:
+    """Return which banned terms the controlled graph risk-reason field authorizes.
+
+    A term is exempted only when a *controlled vocabulary code* states that term,
+    for example ``SANCTIONS_ADJACENT`` for ``"sanction"``. A code such as
+    ``NONE``, ``EXPORT_CONTROL_VIOLATION``, ``FINANCIAL_FRAUD_INVESTIGATION``, or
+    ``FORCED_LABOR_EXPOSURE`` authorizes nothing on its own. This keeps the hard
+    rule intact for unrelated overclaims (``guarantee``, ``no risk``, ...) even
+    when a valid risk reason is present.
+    """
+    used = banned_terms_in(verdict)
+    codes = graph_risk_reasons(retrieval)
+    if not used:
+        return RiskReasonExemption(False, codes, (), None)
+
+    terms = tuple(
+        term
+        for term in used
+        if any(_BANNED_PATTERNS[term].search(code) for code in codes)
+    )
+    if terms:
+        matched_codes = tuple(
+            code
+            for code in codes
+            if any(_BANNED_PATTERNS[term].search(code) for term in terms)
+        )
+        return RiskReasonExemption(
+            True,
+            codes,
+            terms,
+            "graph risk_reason "
+            + ", ".join(matched_codes)
+            + " states the matched term(s): "
+            + ", ".join(terms),
+        )
+
+    graph = retrieval.graph
+    if graph.status != "ok":
+        reason = (
+            f"graph source status is {graph.status!r}; only a successful graph "
+            "result can authorize an exemption"
+        )
+    elif graph.context.lstrip().upper().startswith(_GRAPH_ERROR_PREFIX):
+        reason = (
+            "the graph context carries an [GRAPH ERROR] marker; an error marker "
+            "is not evidence"
+        )
+    elif not codes:
+        reason = "the graph evidence states no controlled risk_reason"
+    else:
+        reason = (
+            "graph risk_reason "
+            + ", ".join(codes)
+            + " does not state the matched term(s)"
+        )
+    return RiskReasonExemption(False, codes, (), reason)
+
+
+@dataclass(frozen=True, slots=True)
 class JudgeResult:
     """The deterministic judgment for one model verdict.
 
     ``model_verdict`` is what the language model returned (``None`` when the
     output was unusable) and ``judge_verdict`` is the final rule-governed result.
     They are kept separate so a later UI or evaluation report can show both.
+
+    ``banned_terms`` and ``banned_fields`` identify exactly which prohibited
+    terms survived the exemption and where they were found. ``exempted_terms``
+    and ``exemption_reason`` record why a term was accepted or refused, so a
+    rejection is inspectable without persisting raw provider output.
     """
 
     passed: bool
@@ -96,6 +221,13 @@ class JudgeResult:
     judge_verdict: Verdict
     triggered_rules: tuple[JudgeRule, ...] = ()
     reasons: tuple[str, ...] = ()
+    banned_terms: tuple[str, ...] = ()
+    banned_fields: tuple[str, ...] = ()
+    exempted_terms: tuple[str, ...] = ()
+    exemption_reason: str | None = None
+    # The validated verdict that was judged, so callers can persist its grounded
+    # prose without re-parsing the raw payload. Never serialized.
+    verdict: SupplierRiskVerdict | None = None
 
     @property
     def rule_triggered(self) -> bool:
@@ -110,17 +242,50 @@ class JudgeResult:
             "judge_verdict": self.judge_verdict,
             "triggered_rules": list(self.triggered_rules),
             "reasons": list(self.reasons),
+            "banned_terms": list(self.banned_terms),
+            "banned_fields": list(self.banned_fields),
+            "exempted_terms": list(self.exempted_terms),
+            "exemption_reason": self.exemption_reason,
         }
+
+
+def banned_term_locations(
+    verdict: SupplierRiskVerdict,
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(term, field)`` for every banned term in the scanned prose.
+
+    Only ``rationale`` and each ``findings`` item are scanned: they are the
+    verdict's evidence-grounded prose. ``missing_evidence`` must name failed
+    sources, and ``reasoning`` is internal chain-of-thought that is never exposed.
+    Findings are labelled ``findings[0]``, ``findings[1]``, and so on.
+    """
+    units: tuple[tuple[str, str], ...] = (
+        (_BANNED_FIELD_RATIONALE, verdict.rationale),
+        *tuple(
+            (f"findings[{index}]", item)
+            for index, item in enumerate(verdict.findings)
+        ),
+    )
+    return tuple(
+        (term, field)
+        for field, text in units
+        for term in BANNED_TERMS
+        if _BANNED_PATTERNS[term].search(text)
+    )
 
 
 def banned_terms_in(verdict: SupplierRiskVerdict) -> tuple[str, ...]:
     """Return the banned terms used by the verdict, in declared order.
 
     Matching is case-insensitive and prefix-based on word boundaries, so
-    ``Sanctions``, ``blacklisted``, and ``guarantees`` are all caught.
+    ``Sanctions``, ``blacklisted``, and ``guarantees`` are all caught. Each term is
+    matched and reported on its own. This is the strict scan; the judge applies
+    the controlled graph risk-reason exemption separately.
     """
-    text = "\n".join((verdict.rationale, *verdict.findings))
-    return tuple(term for term in BANNED_TERMS if _BANNED_PATTERN.search(text))
+    locations = banned_term_locations(verdict)
+    return tuple(
+        term for term in BANNED_TERMS if any(found == term for found, _ in locations)
+    )
 
 
 def unacknowledged_failed_sources(
@@ -219,7 +384,16 @@ def judge_verdict(
         rules.append("no_evidence_for_approval")
         reasons.append("APPROVE was returned although no source produced evidence")
 
-    banned = banned_terms_in(verdict)
+    exemption = risk_reason_exemption(verdict, retrieval)
+    locations = banned_term_locations(verdict)
+    banned = tuple(
+        term for term in banned_terms_in(verdict) if term not in exemption.terms
+    )
+    banned_fields = tuple(
+        dict.fromkeys(
+            field for term, field in locations if term not in exemption.terms
+        )
+    )
     if banned:
         rules.append("banned_content")
         reasons.append(
@@ -236,6 +410,11 @@ def judge_verdict(
         judge_verdict=final_verdict,
         triggered_rules=tuple(rules),
         reasons=tuple(reasons),
+        banned_terms=banned,
+        banned_fields=banned_fields,
+        exempted_terms=exemption.terms,
+        exemption_reason=exemption.reason,
+        verdict=verdict,
     )
 
 

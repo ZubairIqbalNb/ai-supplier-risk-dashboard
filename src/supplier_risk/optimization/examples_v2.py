@@ -23,7 +23,7 @@ inputs always exist, so the prompt format never changes between configurations.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -54,6 +54,54 @@ SIGNATURE_INPUTS_V2: Final[tuple[str, ...]] = (
 
 ALL_SOURCES_V2: Final[tuple[SourceName, ...]] = SOURCE_ORDER
 
+# Deterministic training-example order for ``BootstrapFewShot``.
+#
+# DSPy's bootstrap consumes the trainset in order and stops once it has enough
+# accepted demonstrations, so the *order* decides which archetypes the compiled
+# prompt sees. Sorting by supplier id put APPROVE archetypes first and produced an
+# all-APPROVE demonstration set. This order interleaves labels and decisive
+# sources:
+#
+#   SUP-001 ARCH_CLEAN                 APPROVE
+#   SUP-003 ARCH_CLEAR_PARENT_2HOP     APPROVE
+#   SUP-005 ARCH_CONFLICTED_MITIGATED  APPROVE
+#   SUP-008 ARCH_HIDDEN_PARENT         FLAG (graph)
+#   SUP-011 ARCH_COMPLAINT_HEAVY       FLAG (faiss)
+#   SUP-013 ARCH_BAD_NUMBERS           FLAG (sql)
+#
+# Every id is in the manifest's training partition; the ordering only changes
+# which examples are offered first, not what they contain. The remaining training
+# suppliers follow in supplier-id order so the full partition stays available.
+TRAINING_SELECTION_ORDER: Final[tuple[str, ...]] = (
+    "SUP-001",
+    "SUP-003",
+    "SUP-005",
+    "SUP-008",
+    "SUP-011",
+    "SUP-013",
+)
+
+
+def validate_training_selection_order(manifest: ManifestV2) -> tuple[str, ...]:
+    """Return the deterministic order after checking every id is a training id.
+
+    Raises:
+        OptimizationError: if an id is unknown or belongs to dev/held_out. The
+            optimizer must never receive a non-training example.
+    """
+    train_ids = set(manifest.supplier_ids_for("train"))
+    invalid = [
+        supplier_id
+        for supplier_id in TRAINING_SELECTION_ORDER
+        if supplier_id not in train_ids
+    ]
+    if invalid:
+        raise OptimizationError(
+            "training selection order references non-training suppliers: "
+            + ", ".join(invalid)
+        )
+    return TRAINING_SELECTION_ORDER
+
 
 @dataclass(frozen=True, slots=True)
 class PooledV2ExampleSet:
@@ -75,7 +123,7 @@ def sql_context_v2(record: SupplierRecordV2) -> str:
         (
             (
                 f"[SQL] supplier={profile.supplier_id} name={profile.legal_name} "
-                f"partition={record.partition} sector={profile.sector}"
+                f"sector={profile.sector}"
             ),
             f"reporting_period={metrics.reporting_period}",
             f"on_time_delivery_rate={metrics.on_time_delivery_rate:.3f}",
@@ -235,12 +283,20 @@ def build_v2_example_set(
     sources: Iterable[SourceName] = ALL_SOURCES_V2,
     scenario: str = "all+graph",
     limit: int | None = None,
+    order: Sequence[str] | None = None,
 ) -> V2ExampleSet:
     """Build one partition's v2 examples for a source configuration.
 
+    Args:
+        order: Optional deterministic supplier order applied before ``limit``.
+            Every id must exist in the requested partition; ids not listed keep
+            their supplier-id order after the listed ones. Used for the training
+            partition so ``BootstrapFewShot`` sees a representative sequence.
+
     Raises:
         OptimizationError: for an unknown partition, an invalid source selection,
-            or an invalid limit.
+            an invalid limit, or a selection order that names a supplier outside
+            the partition or repeats one.
         ExampleConstructionError: if the deterministic label disagrees with the
             manifest's gold label.
     """
@@ -254,6 +310,27 @@ def build_v2_example_set(
 
     records = [record for record in dataset.suppliers if record.partition == partition]
     records.sort(key=lambda record: record.supplier_id)
+    if order is not None:
+        by_id = {record.supplier_id: record for record in records}
+        duplicates = sorted(
+            supplier_id
+            for supplier_id in set(order)
+            if list(order).count(supplier_id) > 1
+        )
+        if duplicates:
+            raise OptimizationError(
+                "training selection order contains duplicates: " + ", ".join(duplicates)
+            )
+        missing = [supplier_id for supplier_id in order if supplier_id not in by_id]
+        if missing:
+            raise OptimizationError(
+                f"training selection ids are not in partition {partition!r}: "
+                + ", ".join(missing)
+            )
+        listed = set(order)
+        records = [by_id[supplier_id] for supplier_id in order] + [
+            record for record in records if record.supplier_id not in listed
+        ]
     if limit is not None:
         records = records[:limit]
     return V2ExampleSet(
@@ -310,7 +387,13 @@ def build_v2_partition_examples(
     dev_limit: int | None = None,
     held_out_limit: int | None = None,
 ) -> dict[Partition, V2ExampleSet]:
-    """Build the three v2 partitions independently, always with every source."""
+    """Build the three v2 partitions independently, always with every source.
+
+    The training partition uses :data:`TRAINING_SELECTION_ORDER` so the optimizer
+    is offered a label- and archetype-balanced prefix; dev and held-out keep
+    supplier-id order and are never offered to the optimizer.
+    """
+    selection = validate_training_selection_order(manifest)
     limits: dict[Partition, int | None] = {
         "train": train_limit,
         "dev": dev_limit,
@@ -322,6 +405,7 @@ def build_v2_partition_examples(
             manifest,
             partition,
             limit=limits[partition],
+            order=selection if partition == "train" else None,
         )
         for partition in ("train", "dev", "held_out")
     }
