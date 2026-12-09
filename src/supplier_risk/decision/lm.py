@@ -29,9 +29,9 @@ from supplier_risk.config import ConfigError, LanguageModelSettings
 LMRole = Literal["teacher", "student"]
 LM_ROLES: Final[tuple[LMRole, ...]] = ("teacher", "student")
 
-# ``GEMINI_*`` model values such as ``gemini-2.0-flash`` are completed to the
+# ``GEMINI_*`` model values such as ``gemini-3.5-flash-lite`` are completed to the
 # LiteLLM/DSPy provider form. A value that already names a provider, for example
-# ``gemini/gemini-2.0-flash`` or ``openai/gpt-4o-mini``, is used unchanged.
+# ``gemini/gemini-3.8-flash`` or ``openai/gpt-4o-mini``, is used unchanged.
 DEFAULT_PROVIDER_PREFIX: Final = "gemini/"
 
 

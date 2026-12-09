@@ -130,7 +130,7 @@ def test_artifact_files_contain_no_secret(tmp_path: Path) -> None:
 
 def test_lm_state_saved_on_the_predictor_drops_the_api_key(tmp_path: Path) -> None:
     program = VerdictGenerator()
-    live_lm = dspy.LM("gemini/gemini-2.0-flash", api_key=SENTINEL)
+    live_lm = dspy.LM("gemini/gemini-3.5-flash-lite", api_key=SENTINEL)
     for _, predictor in program.named_predictors():
         predictor.lm = live_lm
 

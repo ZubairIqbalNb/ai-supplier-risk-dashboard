@@ -83,7 +83,7 @@ def test_environ_mapping_does_not_read_dotenv(monkeypatch: pytest.MonkeyPatch) -
 
     settings = load_language_model_settings(environ=BASE_ENV, env_file=".env")
 
-    assert settings.student_model == "gemini-2.0-flash"
+    assert settings.student_model == "gemini-3.5-flash-lite"
 
 
 @pytest.mark.parametrize(
