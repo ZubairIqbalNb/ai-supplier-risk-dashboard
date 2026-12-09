@@ -24,8 +24,8 @@ from supplier_risk.decision import (
 SENTINEL = "test-gemini-key"
 BASE_ENV = {
     "GEMINI_API_KEY": SENTINEL,
-    "GEMINI_TEACHER_MODEL": "gemini-2.5-pro",
-    "GEMINI_STUDENT_MODEL": "gemini-2.0-flash",
+    "GEMINI_TEACHER_MODEL": "gemini-3.8-flash",
+    "GEMINI_STUDENT_MODEL": "gemini-3.5-flash-lite",
 }
 
 
@@ -46,8 +46,8 @@ class RecordingFactory:
 def test_loads_teacher_and_student_models() -> None:
     settings = load_language_model_settings(environ=BASE_ENV)
 
-    assert settings.teacher_model == "gemini-2.5-pro"
-    assert settings.student_model == "gemini-2.0-flash"
+    assert settings.teacher_model == "gemini-3.8-flash"
+    assert settings.student_model == "gemini-3.5-flash-lite"
     assert settings.api_key.get_secret_value() == SENTINEL
     assert settings.masked()["api_key"] == "***"
 
@@ -89,8 +89,8 @@ def test_environ_mapping_does_not_read_dotenv(monkeypatch: pytest.MonkeyPatch) -
 @pytest.mark.parametrize(
     ("configured", "expected"),
     [
-        ("gemini-2.0-flash", "gemini/gemini-2.0-flash"),
-        ("gemini/gemini-2.5-pro", "gemini/gemini-2.5-pro"),
+        ("gemini-3.5-flash-lite", "gemini/gemini-3.5-flash-lite"),
+        ("gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"),
         ("openai/gpt-4o-mini", "openai/gpt-4o-mini"),
     ],
 )
@@ -111,8 +111,8 @@ def test_builds_distinct_teacher_and_student_roles() -> None:
 
     assert isinstance(models, RoleLanguageModels)
     assert [call["model"] for call in factory.calls] == [
-        "gemini/gemini-2.5-pro",
-        "gemini/gemini-2.0-flash",
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.5-flash-lite",
     ]
     assert [call["api_key"] for call in factory.calls] == [SENTINEL, SENTINEL]
     assert models.teacher is factory.models[0]
@@ -129,8 +129,8 @@ def test_masked_roles_never_include_the_key() -> None:
     models = build_role_language_models(settings, lm_factory=factory)
 
     assert models.masked() == {
-        "teacher_model": "gemini/gemini-2.5-pro",
-        "student_model": "gemini/gemini-2.0-flash",
+        "teacher_model": "gemini/gemini-3.8-flash",
+        "student_model": "gemini/gemini-3.5-flash-lite",
     }
     assert SENTINEL not in json.dumps(models.masked())
 
@@ -149,6 +149,6 @@ def test_default_factory_builds_offline_dspy_lms() -> None:
     models = build_role_language_models(load_language_model_settings(environ=BASE_ENV))
 
     assert models.masked() == {
-        "teacher_model": "gemini/gemini-2.5-pro",
-        "student_model": "gemini/gemini-2.0-flash",
+        "teacher_model": "gemini/gemini-3.8-flash",
+        "student_model": "gemini/gemini-3.5-flash-lite",
     }

@@ -38,8 +38,8 @@ def test_parse_args_defaults() -> None:
 def _write_env(path: Path) -> None:
     path.write_text(
         "GEMINI_API_KEY=test-key\n"
-        "GEMINI_TEACHER_MODEL=gemini-2.5-pro\n"
-        "GEMINI_STUDENT_MODEL=gemini-2.0-flash\n",
+        "GEMINI_TEACHER_MODEL=gemini-3.8-flash\n"
+        "GEMINI_STUDENT_MODEL=gemini-3.5-flash-lite\n",
         encoding="utf-8",
     )
 
@@ -88,8 +88,8 @@ def test_compilation_failure_returns_one(
 ) -> None:
     settings = LanguageModelSettings(
         api_key=SecretStr("test-key"),
-        teacher_model="gemini-2.5-pro",
-        student_model="gemini-2.0-flash",
+        teacher_model="gemini-3.8-flash",
+        student_model="gemini-3.5-flash-lite",
     )
     monkeypatch.setattr(cli, "load_language_model_settings", lambda *a, **k: settings)
     monkeypatch.setattr(
